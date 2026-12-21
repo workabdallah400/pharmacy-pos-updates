@@ -129,6 +129,12 @@ export function canManageUser({
     }
   }
 
+  // Protecting the Owner account (must come before the last-admin rule so
+  // another user always gets the explicit owner-protection error).
+  if (isTargetOwner && targetUser && Number(targetUser.id) !== Number(actor.id)) {
+    return { allowed: false, error: 'حساب المالك محمي بالكامل ولا يمكن تعديله أو تعطيله أو حذفه بواسطة أي مستخدم آخر.' };
+  }
+
   // Last active admin protection (delete, disable, or demote)
   if (targetUser?.role === 'admin' && totalAdminsCount <= 1) {
     if (action === 'delete') {
@@ -140,11 +146,6 @@ export function canManageUser({
     if (requestedRole && requestedRole !== 'admin') {
       return { allowed: false, error: 'لا يمكن خفض صلاحية المدير الوحيد المتبقي في النظام.' };
     }
-  }
-
-  // Protecting the Owner account
-  if (isTargetOwner && targetUser && Number(targetUser.id) !== Number(actor.id)) {
-    return { allowed: false, error: 'حساب المالك محمي بالكامل ولا يمكن تعديله أو تعطيله أو حذفه بواسطة أي مستخدم آخر.' };
   }
 
   // Owner can manage everyone else

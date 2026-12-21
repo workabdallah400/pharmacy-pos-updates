@@ -1,15 +1,17 @@
 import React, { useState, useEffect } from 'react';
 import { getElectronBridge } from './electronBridge';
 
-const THEME_KEY = 'PHARMACY_APP_THEME_MODE';
+const THEME_KEY = 'PHARMACY_APP_THEME_MODE_V2';
 const FONT_SIZE_KEY = 'PHARMACY_APP_FONT_SIZE';
 
 export function useThemeAndFontSize() {
   const [theme, setTheme] = useState(() => {
     try {
-      return localStorage.getItem(THEME_KEY) || 'dark';
+      // Clear clinical light theme is the default: dark ink on a bright
+      // surface so every figure in the tables is instantly readable.
+      return localStorage.getItem(THEME_KEY) || 'light';
     } catch (e) {
-      return 'dark';
+      return 'light';
     }
   });
 

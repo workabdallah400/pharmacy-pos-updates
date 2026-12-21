@@ -259,13 +259,6 @@ export function SettingsView({ onUpdatePharmacyName, onRevokeDevice, currentUser
   };
 
   // --- Auto updater helpers ---
-  const resolveUpdateFeedUrl = () => {
-    const configured = String(settings.updateFeedUrl || '').trim();
-    if (configured) return configured;
-    const base = reportServerInfo?.lanUrl || getReportPreviewBaseUrl();
-    return base ? `${String(base).replace(/\/+$/, '')}/updates/` : '';
-  };
-
   const handleCheckUpdates = async () => {
     setUpdateBusy(true);
     try {
@@ -273,7 +266,7 @@ export function SettingsView({ onUpdatePharmacyName, onRevokeDevice, currentUser
       if (res?.available) {
         showToast(`يتوفر تحديث ${res.version} — حمّله ثم ثبّته`);
       } else if (res?.reason === 'no-feed') {
-        showToast('لم يتم ضبط رابط التحديثات — استخدم السيرفر المحلي أو اكتب رابطاً سحابياً');
+        showToast('تعذر تحديد مصدر التحديثات — تأكد من إعدادات GitHub Releases');
       } else if (res?.reason === 'dev') {
         showToast('التحقق من التحديثات يعمل في النسخة المثبتة فقط');
       } else if (res?.reason === 'browser') {

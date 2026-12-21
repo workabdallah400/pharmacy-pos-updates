@@ -134,17 +134,8 @@ export function ShortagesView({
       const stock = effectiveStockBoxes(m);
       // Smart suggested order quantity: (reorder * 2) - current_stock, minimum 5 boxes
       const suggestedQty = Math.max(5, Math.ceil(reorder * 2 - stock));
-      const preferredSupplier =
-        m.preferred_supplier ||
-        (m.category === 'أدوية الضغط والقلب'
-          ? 'الشركة المتحدة للصيادلة (UCP)'
-          : m.category === 'مضادات حيوية'
-          ? 'فارما أوفرسيز'
-          : m.category === 'مسكنات وخافض حرارة'
-          ? 'ابن سينا فارما'
-          : m.category === 'دوار وأذن داخلية'
-          ? 'رامكو فارما'
-          : 'أوفيس فارما');
+      // Never invent a distributor: only what is recorded on the medicine.
+      const preferredSupplier = m.preferred_supplier || '';
 
       return {
         id: m.id,
@@ -152,14 +143,19 @@ export function ShortagesView({
         trade_name: m.trade_name,
         trade_name_ar: m.trade_name_ar,
         generic_name: m.generic_name,
+        barcode: m.barcode || '',
         stock_boxes: Number(m.stock_boxes) || 0,
         stock_strips: Number(m.stock_strips) || 0,
         stock_units: Number(m.stock_units) || 0,
+        strips_per_box: m.strips_per_box || 2,
+        units_per_strip: m.units_per_strip || 10,
+        unit_type: m.unit_type || 'tablets',
+        expiry: m.expiry || '',
         effective_stock: Math.round(stock * 100) / 100,
         reorder_level: reorder,
         suggested_quantity: suggestedQty,
         order_quantity: orderQuantities[m.id] !== undefined ? orderQuantities[m.id] : suggestedQty,
-        shelf: m.shelf || 'A-01',
+        shelf: m.shelf || '',
         preferred_supplier: preferredSupplier,
         price_box: m.price_box,
         type: stock <= 0 ? 'OUT_OF_STOCK' : 'NEAR_EMPTY',
@@ -197,7 +193,8 @@ export function ShortagesView({
       }
 
       const qty = item.order_quantity || 1;
-      const unitCost = (item.price_box || 40) * 0.75; // Approx 25% discount
+      // Use the real catalogue price only; items without a price add 0 instead of an invented estimate.
+      const unitCost = Number(item.price_box) > 0 ? Number(item.price_box) * 0.75 : 0;
       estimatedOrderCost += qty * unitCost;
     });
 
@@ -496,8 +493,8 @@ export function ShortagesView({
             <div className="text-2xl font-black text-emerald-400 flex items-baseline gap-1.5 font-cairo">
               <span>
                 {stats.estimatedOrderCost.toLocaleString('en-US', {
-                  minimumFractionDigits: 0,
-                  maximumFractionDigits: 0
+                  minimumFractionDigits: 2,
+                  maximumFractionDigits: 2
                 })}
               </span>
               <span className="text-xs font-medium text-slate-400">ج.م تقريبياً</span>
@@ -732,7 +729,7 @@ export function ShortagesView({
                 {visibleShortages.map((item, index) => {
                   const isSelected = selectedIds.has(item.id);
                   const isOutOfStock = item.stock_boxes === 0;
-                  const estimatedCost = (item.price_box || 40) * 0.75 * (item.order_quantity || 1);
+                  const estimatedCost = (Number(item.price_box) > 0 ? Number(item.price_box) * 0.75 : 0) * (item.order_quantity || 1);
 
                   return (
                     <tr

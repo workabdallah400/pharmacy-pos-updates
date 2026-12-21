@@ -66,7 +66,7 @@ export function PurchasesView({
     });
 
     const totalSuppliersDebt = suppliers.reduce((sum, s) => sum + (s.balance || 0), 0);
-    const avgDiscount = totalRetail > 0 ? (totalDiscount / totalRetail) * 100 : 25.0;
+    const avgDiscount = totalRetail > 0 ? (totalDiscount / totalRetail) * 100 : 0;
 
     return {
       totalPurchasesNet,
@@ -131,7 +131,7 @@ export function PurchasesView({
             <div>
               <span className="text-xs text-slate-400 font-medium block mb-1">إجمالي مشتريات التوريد</span>
               <div className="text-2xl font-black text-white font-mono" dir="ltr">
-                {stats.totalPurchasesNet.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 0 })} <span className="text-xs font-bold text-teal-300">EGP</span>
+                {stats.totalPurchasesNet.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} <span className="text-xs font-bold text-teal-300">EGP</span>
               </div>
               <span className="text-[10px] text-teal-400 font-medium">صافي مسحوبات الصيدلية من الموزعين</span>
             </div>
@@ -157,7 +157,7 @@ export function PurchasesView({
             <div>
               <span className="text-xs text-slate-400 font-medium block mb-1">مديونيات الموردين الآجلة</span>
               <div className="text-2xl font-black text-amber-400 font-mono" dir="ltr">
-                {stats.totalSuppliersDebt.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 0 })} <span className="text-xs font-bold text-amber-300">EGP</span>
+                {stats.totalSuppliersDebt.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} <span className="text-xs font-bold text-amber-300">EGP</span>
               </div>
               <span className="text-[10px] text-amber-400/90 font-medium">مستحقات واجبة السداد لشركات التوزيع</span>
             </div>

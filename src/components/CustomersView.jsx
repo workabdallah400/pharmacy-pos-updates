@@ -28,6 +28,7 @@ import { CustomerStatementModal } from './CustomerStatementModal';
 import { playBarcodeBeep, playCashDrawerSound } from '../utils/sound';
 import { sqliteService } from '../db/sqliteService';
 import { getPharmacyName } from '../utils/pharmacyIdentity';
+import { downloadXlsxRows } from '../utils/xlsxExport';
 
 export function CustomersView() {
   const [customers, setCustomers] = useState([]);
@@ -241,28 +242,44 @@ export function CustomersView() {
     window.open(url, '_blank');
   };
 
-  // Export to Excel / CSV
+  // Export to a real Excel (.xlsx) workbook
   const handleExportCSV = () => {
     if (customers.length === 0) return;
 
-    let csv = '\uFEFF'; // UTF-8 BOM
-    csv += 'اسم العميل,رقم الهاتف,العنوان,سقف الائتمان (ج.م),المديونية الحالية (ج.م),الحالة,تاريخ آخر دفعة,مبلغ آخر دفعة,ملاحظات\n';
-
-    customers.forEach((c) => {
+    const headers = [
+      'اسم العميل',
+      'رقم الهاتف',
+      'العنوان',
+      'سقف الائتمان (ج.م)',
+      'المديونية الحالية (ج.م)',
+      'الحالة',
+      'تاريخ آخر دفعة',
+      'مبلغ آخر دفعة',
+      'ملاحظات'
+    ];
+    const rows = customers.map((c) => {
       const balance = c.balance || 0;
-      const limit = c.credit_limit || 2000;
-      const status = balance === 0 ? 'مسدد' : balance > limit ? 'تجاوز السقف' : 'مدين';
-
-      csv += `"${c.name}","${c.phone}","${c.address || ''}",${limit},${balance},"${status}","${c.last_payment_date || ''}",${c.last_payment_amount || 0},"${c.notes || ''}"\n`;
+      const limit = c.credit_limit || 0;
+      const status = balance <= 0 ? 'مسدد' : balance > limit ? 'تجاوز السقف' : 'مدين';
+      return [
+        c.name,
+        c.phone,
+        c.address || '',
+        limit,
+        balance,
+        status,
+        c.last_payment_date || '',
+        c.last_payment_amount || 0,
+        c.notes || ''
+      ];
     });
 
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `كشف_ديون_العملاء_${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadXlsxRows(
+      `كشف_ديون_العملاء_${new Date().toISOString().slice(0, 10)}.xlsx`,
+      headers,
+      rows,
+      'Customers'
+    );
     showToast('تم تصدير كشف ديون العملاء بنجاح 📥');
   };
 

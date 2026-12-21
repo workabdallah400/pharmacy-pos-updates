@@ -21,7 +21,8 @@ import {
   Layers,
   Inbox,
   Volume2,
-  Coins
+  Coins,
+  X
 } from 'lucide-react';
 import { playBarcodeBeep, playCashDrawerSound } from '../utils/sound';
 import { AlternativesModal } from './AlternativesModal';
@@ -68,6 +69,11 @@ export function POSView({
   // Cart state
   const [cart, setCart] = useState([]);
   const [discount, setDiscount] = useState(0);
+  // E-stock style flow: pick a result first, then its quantity/unit editor
+  // appears directly under the search bar before adding it to the bill.
+  const [selectedMed, setSelectedMed] = useState(null);
+  const [quickUnit, setQuickUnit] = useState('box');
+  const [quickQty, setQuickQty] = useState(1);
   const [selectedCustomerId, setSelectedCustomerId] = useState(0);
   const [paymentMethod, setPaymentMethod] = useState('كاش');
   const [paidAmount, setPaidAmount] = useState('');
@@ -273,6 +279,10 @@ export function POSView({
       }
     } else if (e.key === 'F8') {
       e.preventDefault();
+      if (!hasPermission(currentUser, 'canManageCash')) {
+        showToast('لا تملك صلاحية تسجيل المصروفات النقدية. اطلب من المدير.', 'error');
+        return;
+      }
       if (requireShift()) setShowExpenseModal(true);
     } else if (!isTyping) {
       // Global HID Barcode Capture: works even when focus is outside the search box
@@ -437,9 +447,10 @@ export function POSView({
   };
 
   // Add Item to Cart (unitType: 'box' | 'strip' | 'unit')
-  const addToCart = (medicine, unitType = 'box') => {
+  // `count` lets the selected-item editor add several units in one validated step.
+  const addToCart = (medicine, unitType = 'box', count = 1) => {
     // 1. Strict Shift Check: completely block adding if no open shift
-    if (!requireShift()) return;
+    if (!requireShift()) return false;
 
     // 2. Strict Zero-Stock Guard: compute exact smallest units available
     const stockBoxes = parseInt(medicine.stock_boxes, 10) || 0;
@@ -451,14 +462,15 @@ export function POSView({
 
     if (totalSmallestUnits <= 0) {
       showToast(`❌ لا يمكن إضافة [${medicine.trade_name_ar || medicine.trade_name}]: الرصيد 0 في المخزن!`, 'error');
-      return;
+      return false;
     }
 
     // Check if adding this unit exceeds available stock
-    const neededSmallestUnits = unitType === 'box' ? (stripsPerBox * unitsPerStrip) : (unitType === 'strip' ? unitsPerStrip : 1);
+    const wanted = Math.max(1, Math.min(999, parseInt(count, 10) || 1));
+    const neededSmallestUnits = (unitType === 'box' ? (stripsPerBox * unitsPerStrip) : (unitType === 'strip' ? unitsPerStrip : 1)) * wanted;
     if (neededSmallestUnits > totalSmallestUnits) {
       showToast(`❌ الكمية المطلوبة غير متوفرة في المخزن!`, 'error');
-      return;
+      return false;
     }
 
     // Check existing cart items for this medicine
@@ -474,7 +486,7 @@ export function POSView({
 
     if (currentUnitsInCart + neededSmallestUnits > totalSmallestUnits) {
       showToast(`❌ تجاوز إجمالي الرصيد المتاح بالمخزن لهذا الصنف!`, 'error');
-      return;
+      return false;
     }
 
     // Clinical Alert: duplicate active ingredient in the same invoice
@@ -499,9 +511,37 @@ export function POSView({
 
     playBarcodeBeep();
 
-    setCart((prevCart) => addCartItemImmutable(prevCart, medicine, unitType));
+    setCart((prevCart) => {
+      let nextCart = prevCart;
+      for (let i = 0; i < wanted; i += 1) {
+        nextCart = addCartItemImmutable(nextCart, medicine, unitType);
+      }
+      return nextCart;
+    });
 
     searchInputRef.current?.focus();
+    return true;
+  };
+
+  // Select a search result → its editor opens right under the search bar
+  // (E-stock flow: search, pick the item, set quantity, then it joins the bill).
+  const selectMedicineForSale = (medicine) => {
+    if (!medicine) return;
+    setSelectedMed(medicine);
+    setQuickUnit('box');
+    setQuickQty(1);
+  };
+
+  const addSelectedToBill = () => {
+    if (!selectedMed) return;
+    const count = Math.max(1, Math.min(999, parseInt(quickQty, 10) || 1));
+    const added = addToCart(selectedMed, quickUnit, count);
+    // Close the editor only after a successful add: one click must add exactly
+    // the quantity shown in the box, not leave the panel open for a second add.
+    if (added) {
+      setSelectedMed(null);
+      setQuickQty(1);
+    }
   };
 
   // Cycle Unit Type in Cart: Box -> Strip -> Unit -> Box (immutable + stock validated + duplicate-merged)
@@ -537,14 +577,25 @@ export function POSView({
     if (validationErr) showToast(validationErr, 'error');
   };
 
-  // Remove Item
+  // Remove Item — deleting a picked line is a privileged action, exactly like
+  // the "حذف أصناف من السلة والمخزن" permission says. A cashier without it
+  // must ask the manager instead of quietly dropping the line.
   const removeItem = (index) => {
+    const canDelete = hasPermission(currentUser, 'canDeleteItem');
+    if (!canDelete) {
+      showToast('لا تملك صلاحية حذف الأصناف من السلة. اطلب من المدير.', 'error');
+      return;
+    }
     setCart((prev) => prev.filter((_, i) => i !== index));
   };
 
   // Clear / New Cart
   const handleClearCart = () => {
     if (cart.length > 0) {
+      if (!hasPermission(currentUser, 'canDeleteItem')) {
+        showToast('لا تملك صلاحية تفريغ السلة. اطلب من المدير.', 'error');
+        return;
+      }
       setCart([]);
       setDiscount(0);
       setPaidAmount('');
@@ -616,6 +667,13 @@ export function POSView({
   const currentPaid = parseFloat(paidAmount) || currentTotal;
   const changeAmount = currentPaid > currentTotal ? currentPaid - currentTotal : 0;
 
+  // Per-user discount ceiling (set by the owner in Users Management).
+  // 0 = unlimited. Admins are never capped.
+  const userMaxDiscountPct =
+    currentUser?.role === 'admin' ? 0 : Number(currentUser?.max_discount_pct) || 0;
+  const maxDiscountValue =
+    userMaxDiscountPct > 0 ? Math.round(currentSubtotal * userMaxDiscountPct) / 100 : null;
+
   // Complete & Checkout (F1)
   const handleCheckout = async () => {
     // Acquire re-entry lock immediately BEFORE any async work (prevents double F1 / double click)
@@ -639,6 +697,16 @@ export function POSView({
     if (safeDisc > currentSubtotal) {
       showToast('⚠️ قيمة الخصم لا يمكن أن تتجاوز إجمالي الفاتورة.', 'warning');
       return;
+    }
+    if (userMaxDiscountPct > 0 && currentSubtotal > 0) {
+      const usedPct = (safeDisc / currentSubtotal) * 100;
+      if (usedPct > userMaxDiscountPct + 0.001) {
+        showToast(
+          `⚠️ نسبة الخصم (${usedPct.toFixed(2)}%) تتجاوز الحد المسموح لحسابك (${userMaxDiscountPct}%).`,
+          'warning'
+        );
+        return;
+      }
     }
 
     submittingRef.current = true;
@@ -888,14 +956,13 @@ export function POSView({
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 onKeyDown={handleSearchKeyDown}
-                placeholder="ابحث باسم الدواء التجاري، المادة الفعالة، أو امسح الباركود مباشرة (F5)..."
+                placeholder="ابحث باسم الدواء أو امسح الباركود (F5)"
                 className="w-full h-12 bg-[#17233A] border border-[#23324D] focus:border-teal-400 focus:shadow-glow-teal rounded-2xl pr-11 pl-28 text-white placeholder-slate-400 text-sm font-semibold outline-none transition-all"
               />
 
-              {/* Barcode Scanner Indicator Badge */}
-              <div className="absolute left-3 flex items-center gap-1.5 bg-[#111A2B] border border-[#23324D] px-2.5 py-1 rounded-xl text-teal-400 text-xs font-mono">
-                <Barcode className="w-4 h-4 text-teal-300" />
-                <span className="text-[11px] font-bold">READY</span>
+              {/* Barcode scanner hint (kept minimal: icon only) */}
+              <div className="absolute left-3 flex items-center text-teal-400/80 pointer-events-none" title="جاهز لمسح الباركود">
+                <Barcode className="w-4 h-4" />
               </div>
             </div>
 
@@ -907,11 +974,143 @@ export function POSView({
                   {filteredMedicines.length} صنف
                 </span>
               </div>
-              <div className="text-[11px] text-slate-400">
-                اضغط <kbd className="bg-[#17233A] text-teal-300 px-1.5 py-0.5 rounded border border-[#23324D]">Enter</kbd> لإضافة أول صنف فوراً
+              <div className="text-[11px] text-slate-400 whitespace-nowrap">
+                <kbd className="bg-[#17233A] text-teal-300 px-1.5 py-0.5 rounded border border-[#23324D]">Enter</kbd> لإضافة أول صنف
               </div>
             </div>
           </div>
+
+          {/* Selected item editor — appears directly under the search bar */}
+          {selectedMed && (() => {
+            const spb = Math.max(1, parseInt(selectedMed.strips_per_box, 10) || 1);
+            const ups = Math.max(1, parseInt(selectedMed.units_per_strip, 10) || 1);
+            const totalUnits =
+              (parseInt(selectedMed.stock_boxes, 10) || 0) * spb * ups +
+              (parseInt(selectedMed.stock_strips, 10) || 0) * ups +
+              (parseInt(selectedMed.stock_units, 10) || 0);
+            const inStock = totalUnits > 0;
+            const unitInfo = getUnitDisplayInfo(selectedMed.unit_type);
+            const hasStrip = unitInfo.hasMidUnit;
+            const unitName = getUnitName(selectedMed.unit_type);
+            const stockBoxesCount = Math.max(0, parseInt(selectedMed.stock_boxes, 10) || 0);
+            const stockStripsCount = Math.max(0, parseInt(selectedMed.stock_strips, 10) || 0);
+            const stockUnitsCount = Math.max(0, parseInt(selectedMed.stock_units, 10) || 0);
+            const unitPrice =
+              Number(selectedMed.price_unit) > 0
+                ? Number(selectedMed.price_unit)
+                : Number(selectedMed.price_strip) > 0
+                ? Number(selectedMed.price_strip) / ups
+                : (Number(selectedMed.price_box) || 0) / (spb * ups);
+            const price =
+              quickUnit === 'box'
+                ? Number(selectedMed.price_box) || 0
+                : quickUnit === 'strip'
+                ? Number(selectedMed.price_strip) || 0
+                : unitPrice;
+            const lineTotal = (Number(price) || 0) * Math.max(1, parseInt(quickQty, 10) || 1);
+
+            return (
+              <div className="mx-3.5 mt-3 rounded-2xl border-2 border-teal-500/50 bg-[#111A2B] shadow-glow-teal overflow-hidden">
+                <div className="flex items-start justify-between gap-2 px-3 py-2 border-b border-teal-500/20 bg-teal-500/10">
+                  <div className="min-w-0">
+                    <div className="text-[10px] font-bold text-teal-300">الصنف المختار — حدّد الوحدة والكمية ثم أضفه للفاتورة</div>
+                    <div className="text-sm font-black text-white truncate">{selectedMed.trade_name_ar}</div>
+                    <div className="text-[11px] text-slate-400 truncate">
+                      {selectedMed.trade_name} • رف {selectedMed.shelf || '—'} • المتاح: {stockBoxesCount} علبة، {stockStripsCount} شريط، {stockUnitsCount} {unitName}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedMed(null)}
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 shrink-0"
+                    aria-label="إلغاء اختيار الصنف"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="p-2.5 flex flex-wrap items-end gap-2">
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setQuickUnit('box')}
+                      className={`px-3 py-2 rounded-xl text-xs font-bold border ${
+                        quickUnit === 'box'
+                          ? 'bg-teal-500 text-slate-950 border-teal-400'
+                          : 'bg-[#17233A] text-slate-300 border-[#23324D]'
+                      }`}
+                    >
+                      علبة
+                    </button>
+                    {hasStrip && (
+                      <button
+                        type="button"
+                        onClick={() => setQuickUnit('strip')}
+                        className={`px-3 py-2 rounded-xl text-xs font-bold border ${
+                          quickUnit === 'strip'
+                            ? 'bg-teal-500 text-slate-950 border-teal-400'
+                            : 'bg-[#17233A] text-slate-300 border-[#23324D]'
+                        }`}
+                      >
+                        شريط
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setQuickUnit('unit')}
+                      className={`px-3 py-2 rounded-xl text-xs font-bold border ${
+                        quickUnit === 'unit'
+                          ? 'bg-cyan-400 text-slate-950 border-cyan-300'
+                          : 'bg-[#17233A] text-cyan-300 border-[#23324D]'
+                      }`}
+                    >
+                      {unitName}
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setQuickQty((q) => Math.max(1, (parseInt(q, 10) || 1) - 1))}
+                      className="w-8 h-9 rounded-lg bg-[#17233A] border border-[#23324D] text-white font-black"
+                    >
+                      −
+                    </button>
+                    <input
+                      type="number"
+                      min="1"
+                      value={quickQty}
+                      onChange={(e) => setQuickQty(Math.max(1, parseInt(e.target.value, 10) || 1))}
+                      className="w-14 h-9 bg-[#0B1220] border border-[#23324D] rounded-lg text-center text-white font-mono text-sm"
+                      aria-label="الكمية"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setQuickQty((q) => (parseInt(q, 10) || 1) + 1)}
+                      className="w-8 h-9 rounded-lg bg-[#17233A] border border-[#23324D] text-white font-black"
+                    >
+                      +
+                    </button>
+                  </div>
+
+                  <div className="flex-1 min-w-[110px] text-left font-mono" dir="ltr">
+                    <div className="text-[10px] text-slate-400">{price.toFixed(2)} × {Math.max(1, parseInt(quickQty, 10) || 1)}</div>
+                    <div className="text-lg font-black text-teal-300">{lineTotal.toFixed(2)} ج</div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={addSelectedToBill}
+                    disabled={!inStock}
+                    className="px-4 py-2.5 rounded-xl bg-gradient-to-l from-teal-600 to-emerald-600 hover:from-teal-500 hover:to-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-black flex items-center gap-1.5 shadow-lg"
+                  >
+                    <Plus className="w-4 h-4" />
+                    إضافة للفاتورة
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Medicines Grid */}
           <div className="flex-1 overflow-y-auto p-3.5 grid grid-cols-[repeat(auto-fill,minmax(260px,1fr))] gap-2.5 content-start">
@@ -941,10 +1140,14 @@ export function POSView({
                 return (
                   <div
                     key={med.id}
-                    className={`p-3 rounded-2xl border transition-all duration-200 flex flex-col justify-between group ${
-                      inStock
+                    onClick={() => selectMedicineForSale(med)}
+                    title="اضغط لاختيار الصنف وتحديد الكمية أسفل شريط البحث"
+                    className={`p-3 rounded-2xl border transition-all duration-200 flex flex-col justify-between group cursor-pointer ${
+                      selectedMed?.id === med.id
+                        ? 'bg-teal-500/10 border-teal-400 ring-2 ring-teal-500/40'
+                        : inStock
                         ? 'bg-[#111A2B] border-[#23324D] hover:border-teal-500/50 hover:bg-[#142035] shadow-sm'
-                        : 'bg-[#111A2B]/70 border-rose-500/25 opacity-80'
+                        : 'bg-[#111A2B] border-[#23324D] hover:border-teal-500/40 shadow-sm opacity-75'
                     }`}
                   >
                     {/* Top Row: Name & Shelf Tag */}
@@ -966,7 +1169,7 @@ export function POSView({
                                 className={`text-[10px] font-bold font-mono px-2 py-0.5 rounded-lg shrink-0 border ${
                                   nearExp.isNearExpiry
                                     ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
-                                    : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                                    : 'bg-[#17233A] text-slate-400 border-[#23324D]'
                                 }`}
                                 title="أقرب تاريخ صلاحية متاح للبيع (يتم بيع الأقدم أولاً تلقائياً)"
                               >
@@ -1005,11 +1208,11 @@ export function POSView({
                                 {inStock ? (
                                   hasStrip ? (
                                     <span>
-                                      {boxes} ع {strips > 0 ? `و ${strips} ش` : ''} {units > 0 ? `و ${units} ${unitTypeName}` : ''}
+                                      {boxes} علبة{strips > 0 ? `، ${strips} شريط` : ''}{units > 0 ? `، ${units} ${unitTypeName}` : ''}
                                     </span>
                                   ) : (
                                     <span>
-                                      {boxes} ع {units > 0 ? `و ${units} ${unitTypeName}` : ''}
+                                      {boxes} علبة{units > 0 ? `، ${units} ${unitTypeName}` : ''}
                                     </span>
                                   )
                                 ) : 'نفد من المخزن'}
@@ -1049,11 +1252,11 @@ export function POSView({
                             {/* Add Box Button */}
                             <button
                               type="button"
-                              onClick={() => addToCart(med, 'box')}
+                              onClick={(e) => { e.stopPropagation(); addToCart(med, 'box'); }}
                               disabled={!inStock}
                               className={`py-1.5 rounded-xl text-xs font-bold flex items-center justify-center gap-0.5 transition-all ${
                                 inStock
-                                  ? 'bg-[#17233A] hover:bg-teal-500 hover:text-slate-950 text-white border border-[#23324D] active:scale-95 cursor-pointer'
+                                  ? 'bg-teal-600 hover:bg-teal-500 text-white border border-teal-500/40 active:scale-95 cursor-pointer'
                                   : 'bg-slate-800/40 text-slate-600 border border-slate-700/40 cursor-not-allowed opacity-50'
                               }`}
                               title={inStock ? 'إضافة علبة كاملة للسلة' : 'الرصيد نفد'}
@@ -1066,11 +1269,11 @@ export function POSView({
                             {hasStrip && (
                               <button
                                 type="button"
-                                onClick={() => addToCart(med, 'strip')}
+                                onClick={(e) => { e.stopPropagation(); addToCart(med, 'strip'); }}
                                 disabled={!inStock || spb <= 1}
                                 className={`py-1.5 rounded-xl text-xs font-bold flex items-center justify-center gap-0.5 transition-all ${
                                   inStock && spb > 1
-                                    ? 'bg-[#17233A] hover:bg-teal-500 hover:text-slate-950 text-white border border-[#23324D] active:scale-95 cursor-pointer'
+                                    ? 'bg-[#17233A] hover:bg-[#202E4C] text-slate-300 border border-[#23324D] active:scale-95 cursor-pointer'
                                     : 'bg-slate-800/20 text-slate-600 border border-slate-800 cursor-not-allowed opacity-40'
                                 }`}
                                 title={spb > 1 ? 'إضافة شريط للسلة' : 'لا يحتوي على شرائط'}
@@ -1083,11 +1286,11 @@ export function POSView({
                             {/* Add Unit / Tablet / Ampoule Button */}
                             <button
                               type="button"
-                              onClick={() => addToCart(med, 'unit')}
+                              onClick={(e) => { e.stopPropagation(); addToCart(med, 'unit'); }}
                               disabled={!inStock}
                               className={`py-1.5 rounded-xl text-xs font-bold flex items-center justify-center gap-0.5 transition-all ${
                                 inStock
-                                  ? 'bg-cyan-500/15 hover:bg-cyan-400 hover:text-slate-950 text-cyan-300 border border-cyan-500/30 active:scale-95 cursor-pointer'
+                                  ? 'bg-[#17233A] hover:bg-[#202E4C] text-slate-300 border border-[#23324D] active:scale-95 cursor-pointer'
                                   : 'bg-slate-800/40 text-slate-600 border border-slate-700/40 cursor-not-allowed opacity-50'
                               }`}
                               title={`إضافة ${unitTypeName} واحد للسلة`}
@@ -1099,10 +1302,10 @@ export function POSView({
                             {/* Alternatives Button (F6) */}
                             <button
                               type="button"
-                              onClick={() => handleOpenAlternatives(med)}
+                              onClick={(e) => { e.stopPropagation(); handleOpenAlternatives(med); }}
                               className={`py-1.5 rounded-xl text-xs font-bold flex items-center justify-center gap-0.5 transition-all ${
                                 !inStock
-                                  ? 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 animate-pulse'
+                                  ? 'bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/30'
                                   : 'bg-[#17233A]/80 hover:bg-[#202E4C] text-slate-300 border border-[#23324D]'
                               }`}
                               title="عرض الأدوية البديلة لنفس المادة الفعالة"
@@ -1304,14 +1507,16 @@ export function POSView({
                       {itemTotal.toFixed(2)}
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => removeItem(index)}
-                      className="w-6 h-6 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 flex items-center justify-center transition-colors"
-                      title="حذف البند"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    {hasPermission(currentUser, 'canDeleteItem') && (
+                      <button
+                        type="button"
+                        onClick={() => removeItem(index)}
+                        className="w-6 h-6 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 flex items-center justify-center transition-colors"
+                        title="حذف البند"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
                 );
               })
@@ -1358,7 +1563,15 @@ export function POSView({
                         setDiscount(0);
                       } else {
                         const clean = Math.max(0, parseFloat(discount) || 0);
-                        setDiscount(Math.min(clean, currentSubtotal));
+                        let finalVal = Math.min(clean, currentSubtotal);
+                        if (maxDiscountValue != null && finalVal > maxDiscountValue) {
+                          finalVal = maxDiscountValue;
+                          showToast(
+                            `⚠️ الحد الأقصى للخصم المسموح لحسابك هو ${userMaxDiscountPct}% (${maxDiscountValue.toFixed(2)} ج.م). تم ضبط الخصم على الحد المسموح.`,
+                            'warning'
+                          );
+                        }
+                        setDiscount(finalVal);
                       }
                     }}
                     className="w-16 h-7 bg-[#17233A] border border-[#23324D] text-center text-rose-300 text-xs font-bold rounded-lg outline-none font-mono disabled:opacity-50"
@@ -1367,6 +1580,13 @@ export function POSView({
                 </div>
               </div>
             </div>
+
+            {userMaxDiscountPct > 0 && (
+              <div className="text-[10px] text-amber-400/90 font-semibold -mt-1">
+                الحد الأقصى للخصم على حسابك: {userMaxDiscountPct}%
+                {maxDiscountValue != null ? ` (حتى ${maxDiscountValue.toFixed(2)} ج.م على هذه الفاتورة)` : ''}
+              </div>
+            )}
 
             {/* Split / Partial Payment Indicator */}
             {paymentMethod === 'مختلط' && (
@@ -1544,13 +1764,15 @@ export function POSView({
             <span>دليل البدائل</span>
           </button>
 
-          <button
-            onClick={() => { if (requireShift()) setShowExpenseModal(true); }}
-            className="flex items-center gap-1 bg-[#17233A] hover:bg-rose-500/20 hover:text-rose-300 border border-[#23324D] px-2 py-0.5 rounded-lg text-[11px] font-medium transition-colors"
-          >
-            <span className="font-bold text-rose-400">F8</span>
-            <span>مصروف نثريات</span>
-          </button>
+          {hasPermission(currentUser, 'canManageCash') && (
+            <button
+              onClick={() => { if (requireShift()) setShowExpenseModal(true); }}
+              className="flex items-center gap-1 bg-[#17233A] hover:bg-rose-500/20 hover:text-rose-300 border border-[#23324D] px-2 py-0.5 rounded-lg text-[11px] font-medium transition-colors"
+            >
+              <span className="font-bold text-rose-400">F8</span>
+              <span>مصروف نثريات</span>
+            </button>
+          )}
         </div>
 
         {/* Live Shift Counter */}

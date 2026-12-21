@@ -14,7 +14,15 @@ export function CustomerStatementModal({
     window.print();
   };
 
-  const history = customer.history || [];
+  // Statements are read oldest-first: the running balance column only makes
+  // sense when each row follows the one before it. The ledger arrives newest
+  // first, so sort by the ledger id (a strictly increasing sequence).
+  const history = [...(customer.history || [])].sort((a, b) => {
+    const ai = Number(a?.id);
+    const bi = Number(b?.id);
+    if (Number.isFinite(ai) && Number.isFinite(bi) && ai !== bi) return ai - bi;
+    return 0;
+  });
   const totalDebit = history.reduce((sum, tx) => sum + (tx.debit || 0), 0);
   const totalCredit = history.reduce((sum, tx) => sum + (tx.credit || 0), 0);
   const currentBalance = customer.balance || 0;

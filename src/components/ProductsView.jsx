@@ -31,7 +31,9 @@ import { StockTakeModal } from './StockTakeModal';
 import { confirmDialog } from './ConfirmDialog';
 import { sqliteService } from '../db/sqliteService';
 import { hasPermission } from '../utils/permissions';
-import { decimalInput, digitsOnly } from '../utils/inputGuards';
+import { decimalInput, digitsOnly, signedIntInput } from '../utils/inputGuards';
+import { getUnitName } from '../utils/pharmacyUnits';
+import { downloadXlsxRows } from '../utils/xlsxExport';
 
 export function ProductsView({ currentUser, medicines = [], onSaveMedicine, onDeleteMedicine }) {
   // Search & Filter State
@@ -161,39 +163,37 @@ export function ProductsView({ currentUser, medicines = [], onSaveMedicine, onDe
     return defaultCats;
   }, [dbCategories, medicines]);
 
-  // Export to CSV
+  // Export to a real Excel (.xlsx) workbook
   const handleExportCSV = () => {
     try {
       const headers = ['المعرف', 'الاسم التجاري', 'الاسم العربي', 'المادة الفعالة', 'الباركود', 'سعر العلبة', 'سعر الشريط', 'رصيد العلب', 'رصيد الشرائط', 'الرف'];
       const rows = (displayMedicines || []).map((m) => [
         m?.id || '',
-        `"${m?.trade_name || ''}"`,
-        `"${m?.trade_name_ar || ''}"`,
-        `"${m?.generic_name || ''}"`,
-        `'${m?.barcode || ''}`,
+        m?.trade_name || '',
+        m?.trade_name_ar || '',
+        m?.generic_name || '',
+        m?.barcode || '',
         m?.price_box || 0,
         m?.price_strip || 0,
         m?.stock_boxes || 0,
         m?.stock_strips || 0,
-        `"${m?.shelf || ''}"`
+        m?.shelf || ''
       ]);
 
-      const csvContent = 'data:text/csv;charset=utf-8,\uFEFF' + [headers.join(','), ...rows.map((e) => e.join(','))].join('\n');
-      const encodedUri = encodeURI(csvContent);
-      const link = document.createElement('a');
-      link.setAttribute('href', encodedUri);
-      link.setAttribute('download', `جرد_الأدوية_${new Date().toISOString().slice(0, 10)}.csv`);
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
+      downloadXlsxRows(
+        `جرد_الأدوية_${new Date().toISOString().slice(0, 10)}.xlsx`,
+        headers,
+        rows,
+        'Inventory'
+      );
 
-      showToast('تم تصدير ملف جرد المخزن (Excel / CSV) بنجاح 📥');
+      showToast('تم تصدير ملف جرد المخزن (Excel) بنجاح 📥');
     } catch (e) {
       showToast('حدث خطأ أثناء تصدير الملف');
     }
   };
 
-  // Download Ready-to-use Excel / CSV Template
+  // Download Ready-to-use Excel Template (.xlsx)
   const handleDownloadTemplate = () => {
     try {
       const headers = [
@@ -212,21 +212,17 @@ export function ProductsView({ currentUser, medicines = [], onSaveMedicine, onDe
       ];
 
       const sampleRows = [
-        ['بنادول أدفانس 500 مجم', 'Panadol Advance 500mg', 'Paracetamol 500mg', '6221234567890', '35.00', '2', '17.50', '20', '0', 'A-01', 'مسكنات وخافض حرارة', '5'],
-        ['كتافلام 50 مجم', 'Cataflam 50mg', 'Diclofenac Potassium', '6229876543210', '62.00', '2', '31.00', '15', '0', 'A-02', 'مسكنات ومضاد التهاب', '3'],
-        ['أوجمنتين 1 جم', 'Augmentin 1gm', 'Amoxicillin + Clavulanic Acid', '6224567890123', '115.00', '2', '57.50', '10', '0', 'B-01', 'مضادات حيوية', '4']
+        ['بنادول أدفانس 500 مجم', 'Panadol Advance 500mg', 'Paracetamol 500mg', '6221234567890', 35.0, 2, 17.5, 20, 0, 'A-01', 'مسكنات وخافض حرارة', 5],
+        ['كتافلام 50 مجم', 'Cataflam 50mg', 'Diclofenac Potassium', '6229876543210', 62.0, 2, 31.0, 15, 0, 'A-02', 'مسكنات ومضاد التهاب', 3],
+        ['أوجمنتين 1 جم', 'Augmentin 1gm', 'Amoxicillin + Clavulanic Acid', '6224567890123', 115.0, 2, 57.5, 10, 0, 'B-01', 'مضادات حيوية', 4]
       ];
 
-      const csvContent = '\uFEFF' + [headers.join(','), ...sampleRows.map((r) => r.map((c) => `"${c}"`).join(','))].join('\n');
-      const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = 'نموذج_إدخال_الأدوية_صيدليتي.csv';
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      URL.revokeObjectURL(url);
+      downloadXlsxRows(
+        'نموذج_إدخال_الأدوية_صيدليتي.xlsx',
+        headers,
+        sampleRows,
+        'Template'
+      );
       showToast('تم تحميل نموذج شيت الإكسيل الجاهز للملء 📥');
     } catch (e) {
       showToast('حدث خطأ أثناء تحميل النموذج');
@@ -480,7 +476,7 @@ export function ProductsView({ currentUser, medicines = [], onSaveMedicine, onDe
             <div>
               <span className="text-xs text-slate-400 font-medium block mb-1">إجمالي الأصناف المسجلة</span>
               <div className="text-2xl font-black text-white font-mono">
-                {(stats.totalItems || 30000).toLocaleString('en-US')}{' '}
+                {(stats.totalItems || 0).toLocaleString('en-US')}{' '}
                 <span className="text-xs font-normal text-slate-400 font-sans">صنف</span>
               </div>
               <span className="text-[10px] text-teal-400 font-medium">دليل الأدوية المصري الشامل</span>
@@ -527,7 +523,7 @@ export function ProductsView({ currentUser, medicines = [], onSaveMedicine, onDe
             <div>
               <span className="text-xs text-slate-400 font-medium block mb-1">أصناف رصيدها صفر (جاهزة للجرد)</span>
               <div className="text-2xl font-black text-rose-400 font-mono">
-                {(stats.outOfStockCount != null ? stats.outOfStockCount : 30000).toLocaleString('en-US')}{' '}
+                {(stats.outOfStockCount || 0).toLocaleString('en-US')}{' '}
                 <span className="text-xs font-normal text-slate-400 font-sans">صنف</span>
               </div>
               <span className="text-[10px] text-rose-400/90 font-medium">جاهزة لاستلام طلبيات الشراء</span>
@@ -810,7 +806,7 @@ export function ProductsView({ currentUser, medicines = [], onSaveMedicine, onDe
                         {/* 4. Strip & Sub-unit Price */}
                         <td
                           className="p-3.5"
-                          title={`العلبة = ${stripsCount} شريط × ${unitsPerStrip} حبة`}
+                          title={`العلبة = ${stripsCount} شريط × ${unitsPerStrip} ${getUnitName(med.unit_type)}`}
                         >
                           {showStripPrice || showUnitPrice ? (
                             <div className="flex flex-col gap-0.5">
@@ -840,7 +836,7 @@ export function ProductsView({ currentUser, medicines = [], onSaveMedicine, onDe
                                 type="number"
                                 min="0"
                                 value={quickStock}
-                                onChange={(e) => setQuickStock(digitsOnly(e.target.value, 7))}
+                                onChange={(e) => setQuickStock(signedIntInput(e.target.value, 7))}
                                 className="w-16 h-8 bg-[#0B1220] border border-teal-400 rounded-lg text-white font-mono font-bold text-xs px-2 outline-none"
                                 dir="ltr"
                               />
@@ -862,7 +858,7 @@ export function ProductsView({ currentUser, medicines = [], onSaveMedicine, onDe
                                 }`}
                               ></span>
                               <span>
-                                {boxes} ع {strips > 0 ? `و ${strips} ش` : ''} {med.stock_units > 0 ? `و ${med.stock_units} ح` : ''}
+                                {boxes} علبة{strips > 0 ? `، ${strips} شريط` : ''}{med.stock_units > 0 ? `، ${med.stock_units} ${getUnitName(med.unit_type)}` : ''}
                               </span>
                             </span>
                           )}

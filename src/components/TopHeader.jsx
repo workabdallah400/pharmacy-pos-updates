@@ -228,7 +228,7 @@ export function TopHeader({
   }
 
   return (
-    <header className="h-14 w-full bg-[#111A2B] border-b border-[#23324D] px-4 flex items-center justify-between text-slate-200 select-none z-30 shrink-0 relative">
+    <header className="app-header h-14 w-full bg-[#111A2B] border-b border-[#23324D] px-4 flex items-center justify-between text-slate-200 select-none z-30 shrink-0 relative">
       
       {/* Toast Notification */}
       {syncToast && (

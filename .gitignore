@@ -1,9 +1,24 @@
 node_modules/
 dist/
 dist-installer/
+dist-installer-v*/
 license-studio/release/
 *.db
+*.db.*
+*.bak
 *.exe
 private/
 *.enc.json
 exports/
+# Secrets & local tokens — never commit
+tmp-token*.txt
+.env
+.env.*
+!.env.example
+# Local logs & scratch output
+*.log
+__pycache__/
+_*.cjs
+_preview/
+_asar_check_*/
+qa-screenshots/

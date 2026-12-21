@@ -30,6 +30,7 @@ import { CloseShiftModal } from './CloseShiftModal';
 import { OpenShiftModal } from './OpenShiftModal';
 import { playBarcodeBeep, playCashDrawerSound } from '../utils/sound';
 import { decimalInput } from '../utils/inputGuards';
+import { hasPermission } from '../utils/permissions';
 import { sqliteService } from '../db/sqliteService';
 
 export function ShiftsView({ currentShift: propCurrentShift, onUpdateCurrentShift, currentUser = null }) {
@@ -49,14 +50,8 @@ export function ShiftsView({ currentShift: propCurrentShift, onUpdateCurrentShif
   useEffect(() => {
     if (propCurrentShift !== undefined) {
       setCurrentShift(propCurrentShift);
-      if (propCurrentShift) {
-        const exp =
-          (propCurrentShift.opening_cash || 0) +
-          (propCurrentShift.cash_sales || 0) +
-          (propCurrentShift.debt_collections || 0) -
-          (propCurrentShift.petty_expenses || 0);
-        setActualCashInput(String(exp));
-      }
+      // The counted-cash field starts EMPTY: prefilling it with the expected
+      // amount let the cashier "count" the drawer blind.
     }
   }, [propCurrentShift]);
 
@@ -137,9 +132,33 @@ export function ShiftsView({ currentShift: propCurrentShift, onUpdateCurrentShif
   const debtCollections = currentShift ? currentShift.debt_collections || 0 : 0;
   const pettyExpenses = currentShift ? currentShift.petty_expenses || 0 : 0;
 
+  // The database stores cash_sales net of cash refunds. The screen shows both
+  // figures so the person closing the drawer can see what came in and what was
+  // handed back instead of guessing from a single net number.
+  const [cashRefunds, setCashRefunds] = useState(0);
+  useEffect(() => {
+    let alive = true;
+    const shiftId = currentShift?.id;
+    if (!shiftId) {
+      setCashRefunds(0);
+      return () => { alive = false; };
+    }
+    sqliteService.getShiftCashRefunds(shiftId)
+      .then((v) => { if (alive) setCashRefunds(Number(v) || 0); })
+      .catch(() => { if (alive) setCashRefunds(0); });
+    return () => { alive = false; };
+  }, [currentShift?.id, currentShift?.cash_sales, currentShift?.petty_expenses, currentShift?.debt_collections]);
+
+  const grossCashSales = cashSales + cashRefunds;
+
   const expectedCash = openingCash + cashSales + debtCollections - pettyExpenses;
   const actualCash = parseFloat(actualCashInput) || 0;
   const cashDiscrepancy = actualCash - expectedCash;
+  const hasCountedCash = String(actualCashInput).trim() !== '';
+  const isManager = currentUser?.role === 'admin' || hasPermission(currentUser, 'canManageSettings');
+  // Cashiers must enter the physically counted amount before seeing what the
+  // system expects; managers may always see it.
+  const showExpectedCash = isManager || hasCountedCash;
 
   // Open Shift
   const handleOpenShift = async (shiftData) => {
@@ -291,38 +310,50 @@ export function ShiftsView({ currentShift: propCurrentShift, onUpdateCurrentShif
           </div>
 
           {currentShift ? (
-            <div className="grid grid-cols-6 gap-3 items-center">
+            <div className="grid grid-cols-3 lg:grid-cols-7 gap-3 items-center">
               {/* 1. Opening Cash */}
               <div className="bg-[#0B1220] p-3 rounded-xl border border-[#23324D] text-center">
                 <span className="text-[10px] text-slate-400 block mb-1">(+) عهدة البداية</span>
                 <span className="font-mono font-bold text-sm text-slate-200">{openingCash.toFixed(2)} ج.م</span>
               </div>
 
-              {/* 2. Cash Sales */}
+              {/* 2. Cash Sales (gross, before refunds) */}
               <div className="bg-[#0B1220] p-3 rounded-xl border border-[#23324D] text-center">
                 <span className="text-[10px] text-slate-400 block mb-1">(+) مبيعات الكاش</span>
-                <span className="font-mono font-bold text-sm text-emerald-400">+{cashSales.toFixed(2)} ج.م</span>
+                <span className="font-mono font-bold text-sm text-emerald-400">+{grossCashSales.toFixed(2)} ج.م</span>
               </div>
 
-              {/* 3. Debt Collections */}
+              {/* 3. Cash Refunds paid back to customers from this drawer */}
+              <div className="bg-[#0B1220] p-3 rounded-xl border border-[#23324D] text-center">
+                <span className="text-[10px] text-slate-400 block mb-1">(-) مرتجعات نقدية</span>
+                <span className="font-mono font-bold text-sm text-rose-400">
+                  {cashRefunds > 0 ? `-${cashRefunds.toFixed(2)} ج.م` : '0.00 ج.م'}
+                </span>
+              </div>
+
+              {/* 4. Debt Collections */}
               <div className="bg-[#0B1220] p-3 rounded-xl border border-[#23324D] text-center">
                 <span className="text-[10px] text-slate-400 block mb-1">(+) تحصيل ديون</span>
                 <span className="font-mono font-bold text-sm text-teal-400">+{debtCollections.toFixed(2)} ج.م</span>
               </div>
 
-              {/* 4. Petty Expenses */}
+              {/* 5. Petty Expenses */}
               <div className="bg-[#0B1220] p-3 rounded-xl border border-[#23324D] text-center">
                 <span className="text-[10px] text-slate-400 block mb-1">(-) مصاريف نثرية</span>
                 <span className="font-mono font-bold text-sm text-rose-400">-{pettyExpenses.toFixed(2)} ج.م</span>
               </div>
 
-              {/* 5. Expected Cash in Drawer */}
+              {/* 6. Expected Cash in Drawer (hidden from cashier until counted) */}
               <div className="bg-[#17233A] p-3 rounded-xl border border-teal-500/40 text-center shadow-glow-teal">
                 <span className="text-[10px] text-teal-300 font-bold block mb-1">(=) النقدية المتوقعة بالدرج</span>
-                <span className="font-mono font-black text-base text-white">{expectedCash.toFixed(2)} ج.م</span>
+                {showExpectedCash ? (
+                  <span className="font-mono font-black text-base text-white">{expectedCash.toFixed(2)} ج.م</span>
+                ) : (
+                  <span className="font-mono font-black text-base text-slate-400" title="تُظهر بعد إدخال النقدية الفعلية بالجرد">••••••</span>
+                )}
               </div>
 
-              {/* 6. Counted Cash Input & Discrepancy */}
+              {/* 7. Counted Cash Input & Discrepancy */}
               <div className="bg-[#0B1220] p-3 rounded-xl border border-[#23324D] flex flex-col justify-center">
                 <label className="text-[10px] font-bold text-slate-400 block mb-1">
                   النقدية الفعلية بالجرد:
@@ -334,11 +365,14 @@ export function ShiftsView({ currentShift: propCurrentShift, onUpdateCurrentShif
                   required
                   value={actualCashInput}
                   onChange={(e) => setActualCashInput(decimalInput(e.target.value, 2))}
+                  placeholder="اكتب المبلغ المعدود"
                   className="w-full bg-[#111A2B] border border-[#23324D] focus:border-teal-400 rounded-lg px-2.5 py-1 text-sm font-bold text-teal-300 font-mono focus:outline-none"
                   aria-label="النقدية الفعلية بالجرد"
                 />
                 <div className="mt-1 text-center">
-                  {cashDiscrepancy === 0 ? (
+                  {!hasCountedCash ? (
+                    <span className="text-[10px] text-slate-500 font-bold">عدّ النقدية أولاً ثم أدخل المبلغ</span>
+                  ) : cashDiscrepancy === 0 ? (
                     <span className="text-[10px] text-emerald-400 font-bold">🟢 متطابق تماماً</span>
                   ) : cashDiscrepancy > 0 ? (
                     <span className="text-[10px] text-amber-400 font-bold">🟡 زيادة (+{cashDiscrepancy.toFixed(2)} ج.م)</span>

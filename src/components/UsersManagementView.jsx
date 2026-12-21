@@ -114,6 +114,7 @@ function UserForm({ existingUser = null, currentUser, onSave, onCancel }) {
     confirmPassword: '',
     is_active: existingUser?.is_active !== 0,
     permissions: existingUser?.permissions || DEFAULT_PERMISSIONS_BY_ROLE.cashier,
+    max_discount_pct: existingUser?.max_discount_pct != null ? String(existingUser.max_discount_pct) : '0',
   });
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
@@ -185,6 +186,7 @@ function UserForm({ existingUser = null, currentUser, onSave, onCancel }) {
           role: formData.role,
           is_active: formData.is_active,
           permissions: formData.permissions,
+          max_discount_pct: formData.role === 'admin' ? 0 : Number(formData.max_discount_pct) || 0,
           updated_by: currentUser?.username || 'admin',
           actor: currentUser
         };
@@ -203,6 +205,7 @@ function UserForm({ existingUser = null, currentUser, onSave, onCancel }) {
           password: formData.password,
           role: formData.role,
           permissions: formData.permissions,
+          max_discount_pct: formData.role === 'admin' ? 0 : Number(formData.max_discount_pct) || 0,
           created_by: currentUser?.username || 'admin',
           actor: currentUser
         });
@@ -340,6 +343,34 @@ function UserForm({ existingUser = null, currentUser, onSave, onCancel }) {
                   </button>
                 );
               })}
+            </div>
+          </div>
+
+          {/* Per-user discount ceiling — blocks any larger discount at checkout */}
+          <div className="space-y-1.5">
+            <label className="block text-xs font-bold text-slate-300">
+              أقصى نسبة خصم مسموحة لهذا المستخدم (%)
+            </label>
+            <div className="flex items-center gap-2">
+              <input
+                type="number"
+                min="0"
+                max="100"
+                step="0.5"
+                dir="ltr"
+                value={formData.max_discount_pct}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setFormData((p) => ({ ...p, max_discount_pct: raw === '' ? '' : String(raw) }));
+                }}
+                placeholder="0"
+                disabled={formData.role === 'admin'}
+                className="w-32 bg-[#0B1220] border border-[#23324D] focus:border-teal-400 rounded-xl px-3 py-2.5 text-sm text-white font-mono focus:outline-none disabled:opacity-50"
+              />
+              <p className="text-[10px] text-slate-500 leading-relaxed">
+                0 = بدون حد (الخصم المفتوح). مثال: 10 تعني أن أي خصم يتجاوز 10% من قيمة الفاتورة سيُرفض ولن يُحفظ.
+                المدير غير مقيّد بهذا الحد.
+              </p>
             </div>
           </div>
 

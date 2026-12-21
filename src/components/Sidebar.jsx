@@ -11,31 +11,42 @@ import {
   BarChart3,
   Settings,
   LogOut,
-  UserCheck,
+  Undo2,
+  ClipboardCheck,
+  Wallet,
   Crown,
-  Stethoscope
+  Stethoscope,
+  ScrollText
 } from 'lucide-react';
 
+// Menu order follows the real pharmacy working day (E-stock style):
+// sell → exchange/return → stock-take → catalogue → purchases → alerts →
+// accounts → shifts → reports → settings. Shortages live ONLY in their own
+// screen (no dashboard alerts).
 export const NAV_ITEMS = [
   { id: 'pos', label: 'نقطة البيع والكاشير', icon: ShoppingCart, tag: 'F1' },
+  { id: 'returns', label: 'مرتجعات واستبدال', icon: Undo2, permission: 'canRefund' },
+  { id: 'stocktake', label: 'جرد المخزون', icon: ClipboardCheck, permission: 'canManageStock' },
   { id: 'products', label: 'دليل الأدوية والمخزن', icon: Pill, tag: 'F5', permission: 'canManageStock' },
   { id: 'purchases', label: 'فواتير الشراء والتوريد', icon: Truck, tag: 'F7', permission: 'canManageStock' },
-  { id: 'shortages', label: 'كشكول النواقص', icon: ClipboardList, badge: 'تنبيه', permission: 'canManageStock' },
-  { id: 'expiry', label: 'تواريخ الصلاحية', icon: Hourglass, badge: 'مهم', permission: 'canManageStock' },
+  { id: 'shortages', label: 'كشكول النواقص', icon: ClipboardList, permission: 'canManageStock' },
+  { id: 'expiry', label: 'تواريخ الصلاحية', icon: Hourglass, permission: 'canManageStock' },
+  { id: 'accounts', label: 'الحسابات والتقارير', icon: Wallet, permission: 'canViewReports' },
   { id: 'customers', label: 'ديون العملاء', icon: BookUser, permission: 'canCloseShift' },
   { id: 'shifts', label: 'إدارة وتقفيل الورديات', icon: Clock, permission: 'canCloseShift' },
   { id: 'reports', label: 'تقارير المبيعات والأرباح', icon: BarChart3, permission: 'canViewReports' },
+  { id: 'audit', label: 'سجل العمليات', icon: ScrollText, permission: 'canViewAuditLog' },
   { id: 'settings', label: 'الإعدادات العامة', icon: Settings, permission: 'canManageSettings' },
 ];
 
-export function Sidebar({ activeTab, onSelectTab, currentUser, onLogout, hasUnreadShortages }) {
+export function Sidebar({ activeTab, onSelectTab, currentUser, onLogout }) {
   const visibleItems = NAV_ITEMS.filter((item) => {
     if (!item.permission) return true;
     return hasPermission(currentUser, item.permission);
   });
 
   return (
-    <aside className="w-64 bg-[#111A2B] border-l border-[#23324D] flex flex-col justify-between select-none z-20 shrink-0">
+    <aside className="app-sidebar w-64 bg-[#111A2B] border-l border-[#23324D] flex flex-col justify-between select-none z-20 shrink-0">
       
       {/* Top Navigation Menu List */}
       <div className="flex-1 overflow-y-auto py-3 px-2.5 space-y-1">
@@ -46,8 +57,6 @@ export function Sidebar({ activeTab, onSelectTab, currentUser, onLogout, hasUnre
         {visibleItems.map((item) => {
           const Icon = item.icon;
           const isActive = activeTab === item.id;
-          const isShortageItem = item.id === 'shortages';
-          const showRedAlertBadge = isShortageItem && hasUnreadShortages && !isActive;
 
           return (
             <button
@@ -75,31 +84,20 @@ export function Sidebar({ activeTab, onSelectTab, currentUser, onLogout, hasUnre
                   }`}
                 >
                   <Icon className="w-4 h-4" />
-                  {showRedAlertBadge && (
-                    <span className="absolute -top-1 -right-1 flex h-2.5 w-2.5">
-                      <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-rose-400 opacity-75"></span>
-                      <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-rose-500"></span>
-                    </span>
-                  )}
                 </div>
                 <span className="text-xs sm:text-sm">{item.label}</span>
               </div>
 
-              {/* Tag or Badge */}
+              {/* Shortcut tag (no shortage alerts on the dashboard) */}
               <div className="flex items-center gap-1.5">
-                {showRedAlertBadge ? (
-                  <span className="inline-flex items-center gap-1 text-[10px] font-bold bg-rose-500/20 text-rose-300 px-2 py-0.5 rounded-full border border-rose-500/40 animate-pulse shadow-sm shadow-rose-900/50">
-                    <span className="w-1.5 h-1.5 rounded-full bg-rose-500"></span>
-                    نواقص جديدة
-                  </span>
-                ) : item.badge && !isShortageItem ? (
+                {item.badge ? (
                   <span className="text-[10px] font-bold bg-amber-500/20 text-amber-300 px-1.5 py-0.5 rounded border border-amber-500/30">
                     {item.badge}
                   </span>
                 ) : null}
 
                 {item.tag && (
-                  <span className="text-[10px] font-mono bg-black/30 text-slate-400 px-1.5 py-0.5 rounded border border-[#23324D]/60">
+                  <span className="text-[9px] font-mono text-slate-500/80 tracking-tight">
                     {item.tag}
                   </span>
                 )}

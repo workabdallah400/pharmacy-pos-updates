@@ -19,6 +19,8 @@ try {
       'PHARMACY_POS_LAST_SEEN_TIME_KEY',
       // Real operational data (never wipe on update)
       'PHARMACY_SETTINGS',
+      'PHARMACY_APP_THEME_MODE_V2',
+      'PHARMACY_APP_FONT_SIZE',
       'PHARMACY_ACTIVE_SHIFT',
       'PHARMACY_ACTIVE_CART',
       'PHARMACY_SHIFTS_HISTORY',
@@ -42,8 +44,17 @@ try {
 // Apply the saved theme + zoom before the first render so the login screen
 // does not flash dark / at the wrong scale on every launch.
 try {
-  const savedTheme = localStorage.getItem('PHARMACY_APP_THEME_MODE');
-  if (savedTheme === 'light') document.documentElement.classList.add('theme-light');
+  // The theme hook stores this under `..._V2`; the old `_V1` key made the first
+  // screens (activation / setup / login) stay dark until the header mounted.
+  const savedTheme = localStorage.getItem('PHARMACY_APP_THEME_MODE_V2') || 'light';
+  const root = document.documentElement;
+  if (savedTheme === 'dark') {
+    root.classList.remove('theme-light');
+    root.classList.add('dark');
+  } else {
+    root.classList.add('theme-light');
+  }
+  root.setAttribute('data-theme', savedTheme === 'dark' ? 'dark' : 'light');
 
   const savedSize = localStorage.getItem('PHARMACY_APP_FONT_SIZE') || 'md';
   const factor = { sm: 0.9, md: 1, lg: 1.1, xl: 1.2 }[savedSize] || 1;

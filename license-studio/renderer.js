@@ -94,11 +94,12 @@ function renderState() {
     keyChip.textContent = '⚠️ مفتاح لا يطابق التطبيق';
     keyChip.className = 'chip warn';
   }
-  $('#countChip').textContent = `📄 ${s.counts.issued} صادر · 🚫 ${s.counts.revoked} ملغى`;
+  $('#countChip').textContent = `📄 ${s.counts.issued} صادر · 🔑 ${s.counts.passwordResets || 0} استعادة · 🚫 ${s.counts.revoked} ملغى`;
 
   // Issue / revoke buttons availability
   $('#btnIssue').disabled = !s.hasKey;
   $('#btnRevoke').disabled = !s.hasKey;
+  if ($('#btnIssueReset')) $('#btnIssueReset').disabled = !s.hasKey;
 
   // Export view
   $('#projectDir').value = s.projectDir || '';
@@ -122,7 +123,119 @@ function renderState() {
 
   renderRevoked();
   renderLog();
+  renderPasswordResets();
 }
+
+/* --------------------------- password resets --------------------------- */
+
+let lastReset = null;
+
+function buildResetMessage(res) {
+  const lines = [
+    'كود استعادة كلمة المرور — صيدليتي',
+    `الصيدلية: ${res.mid}`,
+    `المستخدم: ${res.username}`,
+    `ينتهي: ${fmtDate(res.expiresAt)}`,
+    '',
+    res.token
+  ];
+  return lines.join('\n');
+}
+
+function renderPasswordResets() {
+  const body = $('#resetBody');
+  if (!body) return;
+  const list = (state && state.passwordResets) || [];
+  if (!list.length) {
+    body.innerHTML = '<tr><td colspan="4" class="empty">لم تصدر أي أكواد استعادة بعد.</td></tr>';
+    return;
+  }
+  body.innerHTML = list.map((r) => `
+    <tr>
+      <td class="mono ltr">${esc(r.mid)}</td>
+      <td class="mono ltr">${esc(r.usr || '—')}</td>
+      <td>${esc(fmtDate(r.issuedAt))}</td>
+      <td>${esc(r.expDate ? fmtDate(r.expDate) : '—')}</td>
+    </tr>
+  `).join('');
+}
+
+$('#btnParseReset')?.addEventListener('click', () => {
+  const text = $('#resetRequest').value || '';
+  const mid = (text.match(/EGYP-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}/i) || [''])[0];
+  const userMatch =
+    text.match(/المستخدم\s*:\s*([A-Za-z0-9._-]+)/) ||
+    text.match(/\|\s*([A-Za-z0-9._-]+)\s*$/);
+  if (mid) $('#resetMid').value = mid.toUpperCase();
+  if (userMatch && userMatch[1]) $('#resetUser').value = userMatch[1];
+  if (!mid && !userMatch) {
+    toast('لم أجد كود الصيدلية أو اسم المستخدم في النص', true);
+    return;
+  }
+  toast('تم استخراج بيانات الطلب ✓');
+});
+
+$('#btnIssueReset')?.addEventListener('click', async () => {
+  const mid = $('#resetMid').value.trim();
+  const username = $('#resetUser').value.trim();
+  const days = Number($('#resetDays').value || 1);
+  if (!mid) {
+    setMsg('#resetMsg', 'أدخل كود الصيدلية أولاً.', 'error');
+    return;
+  }
+  if (!username) {
+    setMsg('#resetMsg', 'أدخل اسم المستخدم المطلوب.', 'error');
+    return;
+  }
+
+  setMsg('#resetMsg', 'جارٍ توليد الكود…');
+  $('#btnIssueReset').disabled = true;
+  let res;
+  try {
+    res = await window.studio.issuePasswordReset({ mid, username, days });
+  } finally {
+    $('#btnIssueReset').disabled = false;
+  }
+
+  if (!res || !res.ok) {
+    setMsg('#resetMsg', (res && res.error) || 'فشل توليد الكود.', 'error');
+    return;
+  }
+
+  lastReset = res;
+  setMsg('#resetMsg', '');
+  $('#resetToken').value = res.token;
+  $('#resetMeta').textContent = `${res.mid} · ${res.username} · ينتهي ${fmtDate(res.expiresAt)}`;
+  $('#resetResult').classList.remove('hidden');
+  $('#resetResult').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  await refreshState();
+});
+
+$('#btnResetClear')?.addEventListener('click', () => {
+  $('#resetRequest').value = '';
+  $('#resetMid').value = '';
+  $('#resetUser').value = '';
+  $('#resetDays').value = '1';
+  $('#resetResult').classList.add('hidden');
+  lastReset = null;
+  setMsg('#resetMsg', '');
+});
+
+$('#btnCopyReset')?.addEventListener('click', async () => {
+  const ok = await copyText($('#resetToken').value);
+  toast(ok ? 'تم نسخ الكود ✓' : 'تعذر النسخ', !ok);
+});
+
+$('#btnCopyResetMsg')?.addEventListener('click', async () => {
+  if (!lastReset) return;
+  const ok = await copyText(buildResetMessage(lastReset));
+  toast(ok ? 'تم نسخ الرسالة ✓' : 'تعذر النسخ', !ok);
+});
+
+$('#btnRefreshResets')?.addEventListener('click', async () => {
+  await refreshState();
+  toast('تم التحديث');
+});
 
 /* ------------------------------- revocations --------------------------- */
 

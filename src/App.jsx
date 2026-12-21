@@ -1,7 +1,8 @@
 import { ErrorBoundary } from './components/ErrorBoundary';
 import React, { useState, useEffect } from 'react';
-import { AlertCircle, Bell, X, Download, RefreshCw } from 'lucide-react';
+import { AlertCircle, Download, RefreshCw } from 'lucide-react';
 import { LoginScreen } from './components/LoginScreen';
+import { PasswordRecoveryScreen } from './components/PasswordRecoveryScreen';
 import { TopHeader } from './components/TopHeader';
 import { Sidebar } from './components/Sidebar';
 import { POSView } from './components/POSView';
@@ -12,11 +13,16 @@ import { ExpiryView } from './components/ExpiryView';
 import { CustomersView } from './components/CustomersView';
 import { ShiftsView } from './components/ShiftsView';
 import { ReportsView } from './components/ReportsView';
+import { AuditLogView } from './components/AuditLogView';
+import { AccountsView } from './components/AccountsView';
+import { StockTakeView } from './components/StockTakeView';
+import { ReturnsView } from './components/ReturnsView';
 import { SettingsView } from './components/SettingsView';
 import { PlaceholderView } from './components/PlaceholderView';
 import { ActivationScreen } from './components/ActivationScreen';
 import { FirstRunSetupScreen } from './components/FirstRunSetupScreen';
 import { ForcePasswordChangeScreen } from './components/ForcePasswordChangeScreen';
+import { PharmacyIdentityGate } from './components/PharmacyIdentityGate';
 import { OpenShiftModal } from './components/OpenShiftModal';
 import { ConfirmHost } from './components/ConfirmDialog';
 import { checkLicenseStatus } from './utils/licenseManager';
@@ -39,7 +45,6 @@ import {
 import { checkForUpdates, downloadUpdate, installUpdate, onUpdateStatus } from './utils/updater';
 import { sqliteService } from './db/sqliteService';
 import { hasPermission } from './utils/permissions';
-import { effectiveStockBoxes, reorderLevelOf } from './utils/stockLevels';
 import { INITIAL_MEDICINES } from './data/mockMedicines';
 import { INITIAL_SUPPLIERS, INITIAL_PURCHASES } from './data/mockPurchases';
 
@@ -47,8 +52,8 @@ import { INITIAL_SUPPLIERS, INITIAL_PURCHASES } from './data/mockPurchases';
 // directly. Handy for support, for bookmarks and for quick access from a
 // browser (the desktop app normally starts on the POS screen).
 const VALID_TABS = [
-  'pos', 'products', 'purchases', 'shortages', 'expiry',
-  'customers', 'shifts', 'reports', 'settings'
+  'pos', 'returns', 'stocktake', 'products', 'purchases', 'shortages', 'expiry',
+  'accounts', 'customers', 'shifts', 'reports', 'audit', 'settings'
 ];
 const VALID_SETTINGS_TABS = [
   'receipt', 'hardware', 'backup', 'license', 'users', 'security', 'cloud'
@@ -76,6 +81,9 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState(null);
   const [activeTab, setActiveTab] = useState(() => resolveDeepLinkTab() || 'pos');
   const [pendingPurchaseData, setPendingPurchaseData] = useState(null);
+  // «نسيت كلمة المرور» page (owner-signed recovery code, verified offline)
+  const [showPasswordRecovery, setShowPasswordRecovery] = useState(false);
+  const [recoveryUsername, setRecoveryUsername] = useState('');
   
   // Shifts State
   const [currentShift, setCurrentShift] = useState(() => {
@@ -219,6 +227,11 @@ export default function App() {
     let cancelled = false;
     const run = async () => {
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return;
+      }
+      // Auto-update checks are strictly opt-in: offline-first is the default.
+      // Manual checks from Settings always remain available.
+      if (readSettings().autoCheckUpdates !== true) {
         return;
       }
       const res = await checkForUpdates();
@@ -536,68 +549,46 @@ export default function App() {
         if (parsed.pharmacyName) return parsed.pharmacyName;
       }
     } catch (e) {}
-    return 'صيدلية النخبة الحديثة';
+    return '';
   });
+
+  // True until the owner enters the real pharmacy identity. Gates the whole
+  // workspace so no sale can happen with empty/placeholder receipt data.
+  const [identityMissing, setIdentityMissing] = useState(null);
+
+  const refreshPharmacyIdentity = async () => {
+    try {
+      const s = await sqliteService.getSettings();
+      const name = String(s?.pharmacyName || '').trim();
+      setPharmacyName(name);
+      setIdentityMissing(!name);
+    } catch (e) {
+      setIdentityMissing(true);
+    }
+  };
 
   // Sync pharmacy name & settings from SQLite DB on boot
   useEffect(() => {
-    sqliteService.getSettings().then((s) => {
-      if (s && s.pharmacyName) {
-        setPharmacyName(s.pharmacyName);
-      }
-    }).catch(() => {});
+    refreshPharmacyIdentity();
   }, []);
 
   // 1. Shared Master Medicines State (Clean 0 items)
   const [medicines, setMedicines] = useState([]);
-  const [hasUnreadShortages, setHasUnreadShortages] = useState(false);
-  const [shortageToast, setShortageToast] = useState(null); // { id, message }
-
-  const announceShortages = (newlyShort) => {
-    if (!Array.isArray(newlyShort) || newlyShort.length === 0) return;
-    const first = newlyShort[0];
-    const name = first.trade_name_ar || first.trade_name;
-    const msg = newlyShort.length === 1
-      ? `المنتج [${name}] وصل إلى حد الطلب وتم إضافته إلى كشكول النواقص`
-      : `المنتج [${name}] و (${newlyShort.length - 1}) أصناف أخرى وصلت إلى حد الطلب وتم إضافتها إلى كشكول النواقص`;
-    setShortageToast({ id: Date.now(), message: msg });
-    setHasUnreadShortages(true);
-  };
 
   // Low-RAM mode for 4GB pharmacy PCs: never load 70k-100k medicines into root
   // React state. Every screen (POS, Products, Shortages, Purchases, Alternatives)
   // queries SQLite's indexed tables directly in 1-5ms.
   const reloadMedicinesFromDb = async () => {};
 
-  // Clear red shortage badge when navigating to shortages tab
+  // Navigation. Shortage alerts are intentionally NOT announced on the
+  // dashboard: they live only inside the "كشكول النواقص" screen.
   const handleSelectTab = (tabId) => {
-    if (tabId === 'shortages') {
-      setHasUnreadShortages(false);
-    }
     setActiveTab(tabId);
   };
 
-  // Auto-dismiss shortage toast after 7 seconds
-  useEffect(() => {
-    if (shortageToast) {
-      const timer = setTimeout(() => {
-        setShortageToast(null);
-      }, 7000);
-      return () => clearTimeout(timer);
-    }
-  }, [shortageToast]);
-
-  // 2. Shared Suppliers State
-  const [suppliers, setSuppliers] = useState(() => {
-    try {
-      const saved = localStorage.getItem('PHARMACY_SUPPLIERS_LIST');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      }
-    } catch (e) {}
-    return [];
-  });
+  // 2. Shared Suppliers State — always read from SQLite (never cached in
+  // localStorage, which used to resurrect the old fake seed suppliers).
+  const [suppliers, setSuppliers] = useState([]);
 
   // 3. Shared Purchases Invoices State
   const [purchases, setPurchases] = useState(() => {
@@ -615,9 +606,9 @@ export default function App() {
   useEffect(() => {
     let isCurrent = true;
     sqliteService.getSuppliers().then((dbSups) => {
-      if (isCurrent && dbSups && dbSups.length > 0) {
-        setSuppliers(dbSups);
-      }
+      // Always mirror SQLite (an empty list is a valid state: never resurrect
+      // old fake suppliers from localStorage).
+      if (isCurrent) setSuppliers(Array.isArray(dbSups) ? dbSups : []);
     }).catch(console.warn);
 
     sqliteService.getPurchases().then((dbPurchases) => {
@@ -654,6 +645,7 @@ export default function App() {
     try {
       sqliteService.setCurrentUser(user);
     } catch (e) {}
+    refreshPharmacyIdentity();
     // Respect a deep-linked screen (e.g. #tab=settings&settingsTab=cloud).
     setActiveTab(resolveDeepLinkTab() || 'pos');
   };
@@ -662,7 +654,10 @@ export default function App() {
   const canManageStock = hasPermission(currentUser, 'canManageStock');
   const canCloseShift = hasPermission(currentUser, 'canCloseShift');
   const canViewReports = hasPermission(currentUser, 'canViewReports');
+  const canViewAuditLog = hasPermission(currentUser, 'canViewAuditLog');
   const canManageSettings = hasPermission(currentUser, 'canManageSettings');
+  const canManageCash = hasPermission(currentUser, 'canManageCash');
+  const canRefund = hasPermission(currentUser, 'canRefund');
 
   const handleOpenLicenseSettings = () => {
     if (!canManageSettings) return;
@@ -670,7 +665,16 @@ export default function App() {
     setActiveTab('settings');
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
+    try {
+      await sqliteService.recordAudit(
+        'LOGOUT',
+        'app_users',
+        currentUser?.username || '',
+        'تسجيل خروج من البرنامج',
+        ''
+      );
+    } catch (e) {}
     try {
       sqliteService.clearCurrentUser();
     } catch (e) {}
@@ -679,7 +683,6 @@ export default function App() {
 
   // Save / Add / Update Medicine from ProductsView
   const handleSaveMedicine = (savedMedicine) => {
-    const previous = medicines.find((m) => m.id === savedMedicine.id);
     setMedicines((prev) => {
       const index = prev.findIndex((m) => m.id === savedMedicine.id);
       if (index > -1) {
@@ -690,25 +693,6 @@ export default function App() {
         return [savedMedicine, ...prev];
       }
     });
-
-    // A manual stock edit can push an item into the shortages notebook even
-    // though no sale happened (e.g. shelf count corrected from 0 to 2 while the
-    // reorder level is 3). Announce it exactly like a sale-triggered shortage.
-    if (previous) {
-      const reorder = reorderLevelOf(savedMedicine);
-      const before = effectiveStockBoxes(previous);
-      const after = effectiveStockBoxes(savedMedicine);
-      const crossedLow = before > reorder && after <= reorder;
-      const cameBackToLow = before <= 0 && after > 0 && after <= reorder;
-      if (crossedLow || cameBackToLow) {
-        const name = savedMedicine.trade_name_ar || savedMedicine.trade_name || 'صنف';
-        setShortageToast({
-          id: Date.now(),
-          message: `المنتج [${name}] أصبح عند حد الطلب (${after.toLocaleString('en-US', { maximumFractionDigits: 2 })} علبة) وتم إضافته إلى كشكول النواقص`
-        });
-        setHasUnreadShortages(true);
-      }
-    }
   };
 
   // Delete Medicine from ProductsView
@@ -772,46 +756,106 @@ export default function App() {
   };
 
   // Pay Supplier Debt
-  const handlePaySupplier = (supplierId, amount) => {
+  const handlePaySupplier = async (supplierId, amount) => {
     const target = suppliers.find((s) => s.id === supplierId);
-    if (target?.name) {
-      sqliteService.adjustSupplierBalanceByName(target.name, -Math.abs(amount)).catch(console.warn);
-    }
+    if (!target?.name) return;
+    // paySupplier writes the supplier ledger row, deducts the cash from the
+    // open shift and refuses the payment when the drawer is short, so the
+    // statement and the Z-Report always match what really left the drawer.
+    const res = await sqliteService.paySupplier({
+      supplierId,
+      supplierName: target.name,
+      amount,
+      method: 'كاش'
+    });
     setSuppliers((prevSups) =>
-      prevSups.map((s) => {
-        if (s.id === supplierId) {
-          const newBal = Math.max(0, s.balance - amount);
-          return { ...s, balance: newBal };
-        }
-        return s;
-      })
+      prevSups.map((s) =>
+        s.id === supplierId ? { ...s, balance: Number(res?.balance) || 0 } : s
+      )
     );
   };
 
-  // Open a blank purchase invoice from shortages. The operator enters every
-  // supplier, invoice number, quantity, batch, expiry, price and discount.
-  // Nothing is invented or prefilled by this shortcut.
-  const handleConvertToPurchase = () => {
-    setPendingPurchaseData({ supplierId: null, items: [] });
+  // Convert the selected shortages into a real purchase invoice draft: the
+  // chosen medicines and their order quantities are carried over. The operator
+  // still enters the paper invoice number, batch, expiry and prices; the
+  // purchase modal validates each line before saving.
+  const handleConvertToPurchase = (targetItems = [], supplierFilter = 'ALL') => {
+    const list = Array.isArray(targetItems) ? targetItems : [];
+    const items = list.map((it) => {
+      const qty = Math.max(
+        1,
+        parseInt(it.order_quantity, 10) ||
+          parseInt(it.suggested_quantity, 10) ||
+          parseInt(it.reorder_level, 10) ||
+          1
+      );
+      const priceBox = Number(it.price_box) || 0;
+      const spb = Math.max(1, parseInt(it.strips_per_box, 10) || 2);
+      const ups = Math.max(1, parseInt(it.units_per_strip, 10) || 10);
+      return {
+        medicine_id: it.isCustom ? null : it.id || it.medicine_id || null,
+        barcode: it.barcode || '',
+        trade_name_ar: it.trade_name_ar || it.trade_name || '',
+        trade_name: it.trade_name || it.trade_name_ar || '',
+        generic_name: it.generic_name || '',
+        stock_boxes: Number(it.stock_boxes) || 0,
+        stock_strips: Number(it.stock_strips) || 0,
+        unit_type: it.unit_type || 'tablets',
+        strips_per_box: spb,
+        units_per_strip: ups,
+        quantity: qty,
+        bonus: 0,
+        price_box: priceBox,
+        discount_pct: 0,
+        net_box_price: priceBox,
+        total_net: parseFloat((priceBox * qty).toFixed(2)),
+        profit_per_box: 0,
+        profit_margin_pct: 0,
+        batch_no: '',
+        expiry: it.expiry || ''
+      };
+    });
+
+    let supplierId = null;
+    if (supplierFilter && supplierFilter !== 'ALL') {
+      const match = (suppliers || []).find(
+        (s) => s.name === supplierFilter || s.name.includes(supplierFilter) || supplierFilter.includes(s.name)
+      );
+      supplierId = match ? match.id : null;
+    }
+
+    setPendingPurchaseData({ supplierId, items });
     setActiveTab('purchases');
   };
 
   // Supplier return deduction (reduces supplier debt balance)
   const handleReturnToSupplier = async (supplierName, amount) => {
+    const delta = Number(amount) || 0;
     try {
-      await sqliteService.adjustSupplierBalanceByName(supplierName, -Math.abs(amount));
+      if (delta > 0) {
+        await sqliteService.adjustSupplierBalanceByName(supplierName, -Math.abs(delta));
+      }
+      // Reload instead of guessing: a purchase-batch return is credited inside
+      // closeExpiredPurchaseBatch(), so the UI must read the real balances.
+      const fresh = await sqliteService.getSuppliers();
+      if (Array.isArray(fresh)) {
+        setSuppliers(fresh);
+        return;
+      }
     } catch (e) {
       console.warn('Failed to persist supplier return balance:', e);
     }
-    setSuppliers((prevSups) =>
-      prevSups.map((s) => {
-        if (s.name.includes(supplierName) || supplierName.includes(s.name)) {
-          const newBal = Math.max(0, s.balance - amount);
-          return { ...s, balance: newBal };
-        }
-        return s;
-      })
-    );
+    if (delta > 0) {
+      setSuppliers((prevSups) =>
+        prevSups.map((s) => {
+          if (s.name.includes(supplierName) || supplierName.includes(s.name)) {
+            const newBal = Math.max(0, s.balance - delta);
+            return { ...s, balance: newBal };
+          }
+          return s;
+        })
+      );
+    }
   };
 
   // Deduct stock for expired / disposed medicines
@@ -970,7 +1014,24 @@ export default function App() {
     return (
       <>
         {updateBannerNode}
-        <LoginScreen onLoginSuccess={handleLoginSuccess} />
+        {showPasswordRecovery ? (
+          <PasswordRecoveryScreen
+            initialUsername={recoveryUsername}
+            onBack={() => setShowPasswordRecovery(false)}
+            onSuccess={(user) => {
+              setShowPasswordRecovery(false);
+              handleLoginSuccess(user);
+            }}
+          />
+        ) : (
+          <LoginScreen
+            onLoginSuccess={handleLoginSuccess}
+            onForgotPassword={(typedUsername) => {
+              setRecoveryUsername(String(typedUsername || ''));
+              setShowPasswordRecovery(true);
+            }}
+          />
+        )}
       </>
     );
   }
@@ -997,6 +1058,25 @@ export default function App() {
 
   
 
+  // 5c. Mandatory Pharmacy Identity Gate (before any sale, for owners/managers
+  // who upgraded from a version that shipped placeholder receipt data).
+  if (identityMissing === true) {
+    return (
+      <>
+        {updateBannerNode}
+        <PharmacyIdentityGate
+          currentUser={currentUser}
+          canEdit={canManageSettings}
+          onSaved={(nextSettings) => {
+            setPharmacyName(String(nextSettings?.pharmacyName || '').trim());
+            setIdentityMissing(false);
+          }}
+          onLogout={handleLogout}
+        />
+      </>
+    );
+  }
+
   // 4. Master Shell & Workspace
   return (
     <div className="h-screen w-screen flex flex-col bg-[#0B1220] text-slate-100 overflow-hidden font-cairo">
@@ -1012,46 +1092,12 @@ export default function App() {
 
       {/* Main Workspace with Sidebar on Right (RTL) */}
       <div className="flex-1 flex flex-row overflow-hidden relative">
-        {/* Shortage Reorder Alert Toast Notification */}
-        {shortageToast && (
-          <div className="absolute top-4 left-1/2 -translate-x-1/2 z-50 flex items-center gap-3 bg-gradient-to-r from-rose-950 via-slate-900 to-rose-950 border-2 border-rose-500/70 text-white px-5 py-3 rounded-2xl shadow-2xl shadow-rose-950/80 animate-in fade-in slide-in-from-top-4 duration-300">
-            <div className="w-10 h-10 rounded-xl bg-rose-500/20 border border-rose-500/40 flex items-center justify-center text-rose-400 shrink-0 shadow-inner animate-bounce">
-              <Bell className="w-5 h-5 text-rose-400" />
-            </div>
-            <div className="flex flex-col">
-              <span className="text-xs font-bold text-rose-300">تنبيه حد الطلب والنواقص</span>
-              <span className="text-sm font-extrabold text-white">{shortageToast.message}</span>
-            </div>
-            <div className="flex items-center gap-2 mr-2">
-              <button
-                type="button"
-                onClick={() => {
-                  handleSelectTab('shortages');
-                  setShortageToast(null);
-                }}
-                className="text-xs font-bold bg-rose-600 hover:bg-rose-500 text-white px-3 py-1.5 rounded-lg transition-colors shadow-sm"
-              >
-                عرض كشكول النواقص
-              </button>
-              <button
-                type="button"
-                onClick={() => setShortageToast(null)}
-                className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition-colors"
-                title="إغلاق"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-          </div>
-        )}
-
         {/* Right Sidebar */}
         <Sidebar
           activeTab={activeTab}
           onSelectTab={handleSelectTab}
           currentUser={currentUser}
           onLogout={handleLogout}
-          hasUnreadShortages={hasUnreadShortages}
         />
 
         {/* Center Main Content Area */}
@@ -1070,22 +1116,30 @@ export default function App() {
                 try {
                   // Refresh only the medicines that were actually sold. Reloading
                   // the whole 70k catalogue after every invoice made the cashier
-                  // wait several seconds per sale.
-                  if (Array.isArray(soldIds) && soldIds.length > 0) {
-                    const freshRows = await sqliteService.getMedicinesByIds(soldIds);
-                    if (freshRows.length > 0) {
-                      const newlyShort = freshRows.filter((fresh) => {
-                        const reorder = reorderLevelOf(fresh);
-                        const after = effectiveStockBoxes(fresh);
-                        return after <= reorder;
-                      });
-                      announceShortages(newlyShort);
-                    }
-                  }
+                  // wait several seconds per sale. Shortage alerts are not shown
+                  // on the dashboard — they stay inside the shortages screen.
                   const freshShift = await sqliteService.getCurrentShift();
                   if (freshShift) setCurrentShift(freshShift);
                 } catch (e) {}
               }}
+            />
+          ) : activeTab === 'returns' && canRefund ? (
+            <ReturnsView
+              currentUser={currentUser}
+              currentShift={currentShift}
+              onExit={() => setActiveTab('pos')}
+              onRefundCompleted={async (soldIds) => {
+                try {
+                  const freshShift = await sqliteService.getCurrentShift();
+                  if (freshShift) setCurrentShift(freshShift);
+                } catch (e) {}
+              }}
+            />
+          ) : activeTab === 'stocktake' && canManageStock ? (
+            <StockTakeView
+              currentUser={currentUser}
+              onExit={() => setActiveTab('products')}
+              onCompleted={() => setActiveTab('stocktake')}
             />
           ) : activeTab === 'products' && canManageStock ? (
             <ProductsView
@@ -1120,6 +1174,8 @@ export default function App() {
             />
           ) : activeTab === 'customers' && canCloseShift ? (
             <CustomersView />
+          ) : activeTab === 'accounts' && canViewReports ? (
+            <AccountsView currentUser={currentUser} />
           ) : activeTab === 'shifts' && canCloseShift ? (
             <ShiftsView
               currentShift={currentShift}
@@ -1128,6 +1184,8 @@ export default function App() {
             />
           ) : activeTab === 'reports' && canViewReports ? (
             <ReportsView currentUser={currentUser} />
+          ) : activeTab === 'audit' && canViewAuditLog ? (
+            <AuditLogView currentUser={currentUser} />
           ) : activeTab === 'settings' && canManageSettings ? (
             <SettingsView
               currentUser={currentUser}

@@ -23,6 +23,14 @@ export function FirstRunSetupScreen({ onSetupSuccess }) {
   const [showPassword, setShowPassword] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  // Pharmacy identity (required before the first sale so receipts never print
+  // a placeholder name/address/tax number).
+  const [pharmacyName, setPharmacyName] = useState('');
+  const [pharmacyBranch, setPharmacyBranch] = useState('');
+  const [phone, setPhone] = useState('');
+  const [address, setAddress] = useState('');
+  const [taxNumber, setTaxNumber] = useState('');
+  const [commercialRegister, setCommercialRegister] = useState('');
 
   const handleSetup = async (e) => {
     e.preventDefault();
@@ -30,6 +38,11 @@ export function FirstRunSetupScreen({ onSetupSuccess }) {
 
     if (!fullName.trim() || !username.trim() || !password) {
       setErrorMessage('يرجى ملء جميع الحقول المطلوبة لإنشاء حساب المالك.');
+      return;
+    }
+
+    if (!pharmacyName.trim()) {
+      setErrorMessage('يرجى كتابة اسم الصيدلية (سيظهر على الفواتير والإيصالات).');
       return;
     }
 
@@ -49,7 +62,15 @@ export function FirstRunSetupScreen({ onSetupSuccess }) {
       const res = await sqliteService.createOwner({
         full_name: fullName.trim(),
         username: username.trim(),
-        password
+        password,
+        pharmacy: {
+          pharmacyName,
+          pharmacyBranch,
+          phone,
+          address,
+          taxNumber,
+          commercialRegister
+        }
       });
 
       if (res.success) {
@@ -81,7 +102,84 @@ export function FirstRunSetupScreen({ onSetupSuccess }) {
 
         {/* Form */}
         <form onSubmit={handleSetup} className="p-6 sm:p-7 space-y-4">
-          
+
+          {/* Pharmacy identity */}
+          <div className="space-y-3 p-3.5 rounded-2xl bg-[#0B1220] border border-teal-500/25">
+            <div className="flex items-center gap-2 text-teal-300 text-xs font-black">
+              <Building2 className="w-4 h-4" />
+              <span>هوية الصيدلية (تظهر على الفواتير والإيصالات — إلزامية قبل أول عملية بيع)</span>
+            </div>
+            <div className="space-y-1.5">
+              <label className="block text-xs font-bold text-slate-300">اسم الصيدلية: *</label>
+              <input
+                type="text"
+                value={pharmacyName}
+                onChange={(e) => setPharmacyName(nameInput(e.target.value))}
+                placeholder="مثال: صيدلية النور"
+                className="w-full bg-[#111A2B] border border-[#23324D] focus:border-teal-400 rounded-xl px-3 py-2.5 text-sm text-white focus:outline-none"
+              />
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <label className="block text-xs font-bold text-slate-300">الفرع / العنوان المختصر:</label>
+                <input
+                  type="text"
+                  value={pharmacyBranch}
+                  onChange={(e) => setPharmacyBranch(nameInput(e.target.value))}
+                  placeholder="مثال: الفرع الرئيسي"
+                  className="w-full bg-[#111A2B] border border-[#23324D] focus:border-teal-400 rounded-xl px-3 py-2 text-sm text-white focus:outline-none"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="block text-xs font-bold text-slate-300">رقم الهاتف:</label>
+                <input
+                  type="tel"
+                  dir="ltr"
+                  value={phone}
+                  onChange={(e) => setPhone(e.target.value.replace(/[^\d+\s-]/g, ''))}
+                  placeholder="رقم هاتف الصيدلية"
+                  className="w-full bg-[#111A2B] border border-[#23324D] focus:border-teal-400 rounded-xl px-3 py-2 text-sm text-white font-mono focus:outline-none text-left"
+                />
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <label className="block text-xs font-bold text-slate-300">العنوان الكامل:</label>
+              <input
+                type="text"
+                value={address}
+                onChange={(e) => setAddress(e.target.value)}
+                placeholder="الشارع - المنطقة - المحافظة"
+                className="w-full bg-[#111A2B] border border-[#23324D] focus:border-teal-400 rounded-xl px-3 py-2 text-sm text-white focus:outline-none"
+              />
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <label className="block text-xs font-bold text-slate-300">الرقم الضريبي (اختياري):</label>
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={taxNumber}
+                  onChange={(e) => setTaxNumber(e.target.value)}
+                  placeholder="اتركه فارغاً إن لم يكن مسجلاً"
+                  className="w-full bg-[#111A2B] border border-[#23324D] focus:border-teal-400 rounded-xl px-3 py-2 text-sm text-white font-mono focus:outline-none text-left"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="block text-xs font-bold text-slate-300">السجل التجاري (اختياري):</label>
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={commercialRegister}
+                  onChange={(e) => setCommercialRegister(e.target.value)}
+                  placeholder="اتركه فارغاً إن لم يكن مسجلاً"
+                  className="w-full bg-[#111A2B] border border-[#23324D] focus:border-teal-400 rounded-xl px-3 py-2 text-sm text-white font-mono focus:outline-none text-left"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="text-xs font-black text-slate-300 pt-1">بيانات حساب المالك</div>
+
           {/* Full Name */}
           <div className="space-y-1.5">
             <label className="block text-xs font-bold text-slate-300">
@@ -103,7 +201,7 @@ export function FirstRunSetupScreen({ onSetupSuccess }) {
           {/* Username */}
           <div className="space-y-1.5">
             <label className="block text-xs font-bold text-slate-300">
-              اسم المستخدم لتسجيل الدخول (Username):
+              اسم المستخدم:
             </label>
             <div className="relative">
               <UserCheck className="absolute right-3.5 top-3 w-4 h-4 text-slate-400" />
@@ -124,7 +222,7 @@ export function FirstRunSetupScreen({ onSetupSuccess }) {
           {/* Password */}
           <div className="space-y-1.5">
             <label className="block text-xs font-bold text-slate-300">
-              كلمة المرور (Password):
+              كلمة المرور:
             </label>
             <div className="relative">
               <Lock className="absolute right-3.5 top-3 w-4 h-4 text-slate-400" />

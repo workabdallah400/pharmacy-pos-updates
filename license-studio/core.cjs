@@ -60,6 +60,92 @@ function signToken(privateKey, payload) {
   return `LIC2.${payloadBase64Url}.${base64UrlEncode(signature)}`;
 }
 
+/* ----------------------- password reset tokens ----------------------- */
+/*
+ * Deliberately separate from the licence token generator above:
+ *   - different prefix (RST2) and payload shape,
+ *   - one-time nonce (jti) burned by the app,
+ *   - short lifetime (1-7 days) and bound to one machine + one username.
+ *
+ * The app verifies it offline with the same shipped public key and never
+ * stores any secret, so a reset code cannot be forged on the customer side.
+ */
+
+const RESET_TOKEN_PREFIX = 'RST2';
+const RESET_PAYLOAD_KEYS = ['v', 'kid', 'mid', 'usr', 'iat', 'exp', 'jti'];
+const MAX_RESET_DAYS = 7;
+
+function buildResetPayload({ kid, mid, username, usr, iat, exp, jti }) {
+  const payloadObj = {
+    v: 1,
+    kid: String(kid || '').trim(),
+    mid: String(mid || '').trim().toUpperCase(),
+    usr: String(usr ?? username ?? '').trim(),
+    iat: Math.floor(Number(iat) || Date.now() / 1000),
+    exp: Math.floor(Number(exp) || 0),
+    jti: String(jti || '').trim()
+  };
+  const canonicalStr = JSON.stringify(payloadObj, RESET_PAYLOAD_KEYS);
+  return { payloadObj, canonicalStr, payloadBase64Url: base64UrlEncode(canonicalStr) };
+}
+
+function signResetToken(privateKey, payload) {
+  const { payloadBase64Url } = buildResetPayload(payload);
+  const message = Buffer.from(`${RESET_TOKEN_PREFIX}.${payloadBase64Url}`, 'utf8');
+  const signature = crypto.sign(null, message, privateKey);
+  return `${RESET_TOKEN_PREFIX}.${payloadBase64Url}.${base64UrlEncode(signature)}`;
+}
+
+function issuePasswordResetToken(privateKey, { mid, username, days = 1 } = {}) {
+  const machineId = normalizeMachineId(mid);
+  if (!isValidMachineId(machineId)) {
+    throw new Error('كود الجهاز غير صالح — الصيغة الصحيحة: EGYP-XXXX-YYYY-ZZZZ');
+  }
+
+  const user = String(username || '').trim();
+  if (!/^[a-zA-Z0-9._-]{3,32}$/.test(user)) {
+    throw new Error('اسم المستخدم غير صالح (3-32 حرفاً إنجليزياً أو أرقاماً أو . _ -).');
+  }
+
+  const n = Number(days || 1);
+  if (!Number.isFinite(n) || n <= 0 || n > MAX_RESET_DAYS) {
+    throw new Error(`صلاحية الكود من 1 إلى ${MAX_RESET_DAYS} أيام.`);
+  }
+
+  const iat = Math.floor(Date.now() / 1000);
+  const exp = iat + Math.round(n * 86400);
+  const payload = {
+    kid: APP_PUBLIC_KEY.kid,
+    mid: machineId,
+    usr: user,
+    iat,
+    exp,
+    jti: crypto.randomBytes(12).toString('hex')
+  };
+
+  return {
+    token: signResetToken(privateKey, payload),
+    payload,
+    username: user,
+    mid: machineId,
+    expiresAt: new Date(exp * 1000).toISOString()
+  };
+}
+
+function inspectPasswordResetToken(privateKey, token) {
+  const parts = String(token || '').trim().split('.');
+  if (parts.length !== 3 || parts[0] !== RESET_TOKEN_PREFIX) {
+    throw new Error('صيغة كود استعادة كلمة المرور غير صحيحة.');
+  }
+  const payload = JSON.parse(
+    Buffer.from(parts[1].replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8')
+  );
+  const signature = Buffer.from(parts[2].replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+  const publicKey = crypto.createPublicKey(privateKey);
+  const valid = crypto.verify(null, Buffer.from(`${RESET_TOKEN_PREFIX}.${parts[1]}`, 'utf8'), publicKey, signature);
+  return { payload, signatureValid: valid, matchesAppKey: keyMatchesApp(privateKey) };
+}
+
 function normalizeMachineId(value) {
   return String(value || '').trim().toUpperCase();
 }
@@ -246,6 +332,11 @@ module.exports = {
   buildPayload,
   hashRecoveryCode,
   signToken,
+  RESET_TOKEN_PREFIX,
+  buildResetPayload,
+  signResetToken,
+  issuePasswordResetToken,
+  inspectPasswordResetToken,
   normalizeMachineId,
   canonicalMid,
   isValidMachineId,

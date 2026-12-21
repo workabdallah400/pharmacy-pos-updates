@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { X, Pill, Sparkles, CheckCircle2, AlertCircle } from 'lucide-react';
 import { PHARMACY_DOSAGE_UNITS, getUnitDisplayInfo } from '../utils/pharmacyUnits';
 import { isExpiryInPast, parseExpiryDate, validateExpiryInput } from '../utils/validation';
-import { decimalInput, digitsOnly, latinDigits } from '../utils/inputGuards';
+import { decimalInput, digitsOnly, latinDigits, signedIntInput } from '../utils/inputGuards';
 
 const CATEGORIES = [
   'مسكنات وخافض حرارة',
@@ -584,7 +584,7 @@ export function ProductModal({ isOpen = true, onClose, medicine, medicineToEdit,
                       type="number"
                       min="0"
                       value={formData.stock_boxes}
-                      onChange={(e) => setFormData({ ...formData, stock_boxes: digitsOnly(e.target.value, 7) })}
+                      onChange={(e) => setFormData({ ...formData, stock_boxes: signedIntInput(e.target.value, 7) })}
                       className="w-full h-10 bg-[#17233A] border border-[#23324D] focus:border-teal-400 rounded-xl px-3 text-white font-mono text-xs outline-none"
                       dir="ltr"
                     />
@@ -599,7 +599,7 @@ export function ProductModal({ isOpen = true, onClose, medicine, medicineToEdit,
                         type="number"
                         min="0"
                         value={formData.stock_strips}
-                        onChange={(e) => setFormData({ ...formData, stock_strips: digitsOnly(e.target.value, 7) })}
+                        onChange={(e) => setFormData({ ...formData, stock_strips: signedIntInput(e.target.value, 7) })}
                         className="w-full h-10 bg-[#17233A] border border-[#23324D] focus:border-teal-400 rounded-xl px-3 text-teal-300 font-mono text-xs outline-none"
                         dir="ltr"
                       />
@@ -614,7 +614,7 @@ export function ProductModal({ isOpen = true, onClose, medicine, medicineToEdit,
                       type="number"
                       min="0"
                       value={formData.stock_units}
-                      onChange={(e) => setFormData({ ...formData, stock_units: digitsOnly(e.target.value, 7) })}
+                      onChange={(e) => setFormData({ ...formData, stock_units: signedIntInput(e.target.value, 7) })}
                       className="w-full h-10 bg-[#17233A] border border-[#23324D] focus:border-teal-400 rounded-xl px-3 text-cyan-300 font-mono text-xs outline-none"
                       dir="ltr"
                     />

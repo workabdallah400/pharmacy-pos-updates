@@ -1,13 +1,16 @@
 // Default System Configuration & Settings
 export const DEFAULT_SETTINGS = {
-  // 1. Branding & Receipt Customization
-  pharmacyName: 'صيدليتي',
-  pharmacyBranch: 'الفرع الرئيسي - مدينة نصر',
-  address: 'شارع مصطفى النحاس - تقاطع مكرم عبيد - القاهرة',
-  phone: '0226710099',
-  hotline: '19011',
-  taxNumber: 'TR-782-901-443',
-  commercialRegister: 'CR-104928',
+  // 1. Branding & Receipt Customization — intentionally EMPTY on a fresh
+  // install. The owner must enter their real pharmacy identity before the
+  // first sale so no placeholder name, address or tax number is ever printed
+  // on a customer receipt.
+  pharmacyName: '',
+  pharmacyBranch: '',
+  address: '',
+  phone: '',
+  hotline: '',
+  taxNumber: '',
+  commercialRegister: '',
   receiptGreeting: 'أهلاً وسهلاً بكم • نتمنى لكم دوام الصحة والشفاء العاجل',
   receiptFooter: 'البضاعة المباعة ترد وتستبدل خلال 14 يوماً من تاريخ الفاتورة مع أصل الإيصال وفق تعليمات وزارة الصحة.',
 

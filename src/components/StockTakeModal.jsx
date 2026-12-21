@@ -14,6 +14,7 @@ import {
 import { sqliteService } from '../db/sqliteService';
 import { confirmDialog } from './ConfirmDialog';
 import { digitsOnly } from '../utils/inputGuards';
+import { getUnitName } from '../utils/pharmacyUnits';
 
 export function StockTakeModal({ isOpen, onClose, currentUser, onComplete }) {
   const [activeTab, setActiveTab] = useState('new'); // 'new' | 'history'
@@ -474,7 +475,7 @@ export function StockTakeModal({ isOpen, onClose, currentUser, onComplete }) {
 
                         <td className="p-3 text-center font-mono text-slate-300">
                           <span className="px-2 py-0.5 rounded bg-[#17233A] border border-[#23324D]">
-                            {sysBoxes} ع {spb > 1 ? `+ ${sysStrips} ش` : ''} {ups > 1 ? `+ ${sysUnits} و` : ''}
+                            {sysBoxes} علبة{spb > 1 ? `، ${sysStrips} شريط` : ''}{ups > 1 ? `، ${sysUnits} ${getUnitName(med.unit_type)}` : ''}
                           </span>
                         </td>
 

@@ -147,7 +147,7 @@ export function ActivationScreen({
   const isExpired = currentStatus === 'EXPIRED';
   const isClockTamper = currentStatus === 'CLOCK_TAMPER';
 
-  let iconGradient = 'from-[#14B8A6] to-[#10B981]';
+  let iconGradient = 'from-[#3399FF] to-[#007AFF]';
   let IconComponent = ShieldCheck;
   if (isRevoked || isClockTamper) {
     iconGradient = 'from-rose-500 to-red-600';
@@ -263,6 +263,12 @@ export function ActivationScreen({
                 )}
               </button>
             </div>
+
+            {/* The code is permanent: explain it so a customer never fears an update */}
+            <p className="text-[11px] leading-relaxed text-slate-400 text-center">
+              🔒 هذا الكود <b className="text-slate-300">ثابت ومحفوظ على هذا الجهاز</b> — لا يتغيّر مع تحديث البرنامج
+              ولا مع إعادة التسجيل، ويُلزم مفتاح التفعيل بنفس الجهاز.
+            </p>
           </div>
 
           {/* 3. Big WhatsApp Green Button (h-12 / 48px) */}

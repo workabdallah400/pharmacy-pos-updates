@@ -24,6 +24,12 @@ const releaseBody = [
   ...(isMandatory ? ['', '<!-- MANDATORY_UPDATE -->', '**تنبيه:** هذا تحديث إجباري.'] : []),
   '',
   '### أبرز التحسينات والإصلاحات:',
+  '- **شاشات جديدة مستقلة:** الحسابات (أرصدة العملاء والموردين)، المرتجعات، الجرد، وسجل التدقيق مع سلسلة تشفير SHA-256 غير قابلة للتعديل.',
+  '- **تصدير Excel حقيقي (.xlsx)** لجميع التقارير والبيانات بدلاً من ملفات CSV.',
+  '- **استعادة كلمة مرور المدير أوفلاين** بكود موقّع Ed25519 صالح لمرة واحدة، وبوابة هوية للصيدلية عند أول تشغيل.',
+  '- **تثبيت معرّف الجهاز (Machine ID)** وتحسينات الترخيص والأمان ومنع التلاعب.',
+  '- **تحديثات GitHub Releases فقط** مع مقارنة إصدارات صحيحة، وفحص التحديث التلقائي اختياري بالكامل (أوفلاين افتراضياً).',
+  '- **تحسينات الشراء والمخزون:** دفعات افتتاحية، أسعار ثلاثية الوحدات، FEFO، وإغلاق الدفعات المنتهية مع الحفاظ على فاتورة الشراء.',
   '- **حفظ فوري ضد انقطاع الكهرباء (`fsync`):** حفظ وتفريغ فوري على القرص لكل عملية بيع أو مرتجع أو شراء أو وردية قبل إظهار رسالة النجاح.',
   '- **الوردية الليلية العابرة لمنتصف الليل:** الوردية المفتوحة يوم 29 والمستمرة بعد 12 بالليل تُنسب بالكامل ليوم فتحها (29) بدون تقسيم أو إغلاق تلقائي.',
   '- **الوضع الأوفلاين 100% افتراضياً:** إلغاء أي طلبات إنترنت أو فحص تحديثات تلقائي بدون تفعيل صريح من الإعدادات.',
@@ -71,6 +77,20 @@ function requestJson(method, reqPath, body, hostname = 'api.github.com') {
       headers['Content-Type'] = 'application/json';
     }
     const req = https.request({ hostname, method, path: reqPath, headers, timeout: 60000 }, (res) => {
+      if ([301, 302, 307, 308].includes(res.statusCode) && res.headers.location && method === 'GET') {
+        res.resume();
+        let nextPath = reqPath;
+        let nextHost = hostname;
+        try {
+          const target = new URL(res.headers.location);
+          nextHost = target.hostname;
+          nextPath = `${target.pathname}${target.search}`;
+        } catch (_) {
+          nextPath = res.headers.location;
+        }
+        resolve(requestJson('GET', nextPath, null, nextHost));
+        return;
+      }
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
       res.on('end', () => {

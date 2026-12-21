@@ -33,7 +33,8 @@ import {
   decimalInput,
   digitsOnly,
   invoiceNumberInput,
-  nameInput
+  nameInput,
+  signedIntInput
 } from '../utils/inputGuards';
 
 export function NewPurchaseModal({
@@ -682,7 +683,7 @@ export function NewPurchaseModal({
             <div className="sm:col-span-4 relative">
               <label className="block text-slate-400 text-[11px] font-semibold mb-1 flex items-center gap-1">
                 <Search className="w-3.5 h-3.5 text-teal-400" />
-                <span>اسم الدواء (ابحث في 23,000 صنف) *</span>
+                <span>اسم الدواء (ابحث في دليل الأدوية) *</span>
               </label>
               <div className="relative">
                 <input
@@ -772,7 +773,7 @@ export function NewPurchaseModal({
                 type="number"
                 min="1"
                 value={quantity}
-                onChange={(e) => setQuantity(digitsOnly(e.target.value, 7))}
+                onChange={(e) => setQuantity(signedIntInput(e.target.value, 7))}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') handleAddItem(e);
                 }}
@@ -787,7 +788,7 @@ export function NewPurchaseModal({
                 type="number"
                 min="0"
                 value={bonus}
-                onChange={(e) => setBonus(digitsOnly(e.target.value, 7))}
+                onChange={(e) => setBonus(signedIntInput(e.target.value, 7))}
                 className="w-full h-10 bg-[#17233A] border border-[#23324D] focus:border-teal-400 text-center font-mono font-bold text-emerald-400 rounded-xl outline-none"
               />
             </div>

@@ -234,13 +234,12 @@ export function ExpiryView({
 
     try {
       if (batch.is_manual || String(batch.id).startsWith('MED-')) {
+        // Manual (stock-only) batch: emptying the medicine is the whole job.
         await sqliteService.clearMedicineStockAndExpiry(batch.medicine_id);
-        if (onDeductMedicineStock) {
-          onDeductMedicineStock(batch.medicine_id, batch.quantity_boxes);
-        }
       } else {
-        // deletePurchaseItem already reverses medicines stock in SQLite
-        await sqliteService.deletePurchaseItem(batch.id);
+        // Real purchase batch: take only the boxes still on the shelf and keep
+        // the purchase line. Destruction is a loss, so the supplier debt stays.
+        await sqliteService.closeExpiredPurchaseBatch(batch.id, { reduceSupplierDebt: false });
       }
     } catch (e) {
       console.warn('Failed to dispose batch:', e);
@@ -282,9 +281,13 @@ export function ExpiryView({
       const supName = String(b.supplier_name || '').trim() || 'شركة التوزيع';
       const costBox = Number(b.cost_box) || ((Number(b.price_box) || 0) * 0.75);
       const amount = Math.round(costBox * (Number(b.quantity_boxes) || 0) * 100) / 100;
-      const entry = bySupplier.get(supName) || { batches: [], amount: 0 };
+      const isManual = b.is_manual || String(b.id).startsWith('MED-');
+      const entry = bySupplier.get(supName) || { batches: [], amount: 0, manualAmount: 0 };
       entry.batches.push(b);
       entry.amount = Math.round((entry.amount + amount) * 100) / 100;
+      // deletePurchaseItem() already reverses the supplier debt for real purchase
+      // lines, so only manual (stock-only) batches still need an explicit debit.
+      if (isManual) entry.manualAmount = Math.round((entry.manualAmount + amount) * 100) / 100;
       bySupplier.set(supName, entry);
     }
 
@@ -297,12 +300,35 @@ export function ExpiryView({
 
     isMutatingRef.current = true;
     try {
+      // Warn loudly when a batch still has a long shelf life: returning an
+      // ordinary supplier debt-credit for non-expiring stock is a real money
+      // decision and must be confirmed explicitly.
+      const FAR_EXPIRY_DAYS = 180;
+      const farBatches = targetBatches
+        .map((b) => {
+          const raw = b.expiry_date || b.expiry;
+          if (!raw) return null;
+          const time = new Date(`${String(raw).slice(0, 10)}T00:00:00`).getTime();
+          if (!Number.isFinite(time)) return null;
+          const daysLeft = Math.ceil((time - Date.now()) / 86400000);
+          return daysLeft > FAR_EXPIRY_DAYS ? { b, daysLeft } : null;
+        })
+        .filter(Boolean);
+      const farWarning = farBatches.length > 0
+        ? `\n\n⚠️ تحذير: ${farBatches.length} تشغيلة منها لم تقترب من الانتهاء (صلاحيتها أبعد من ${FAR_EXPIRY_DAYS} يوماً):\n` +
+          farBatches
+            .slice(0, 6)
+            .map(({ b, daysLeft }) => `• ${b.trade_name_ar || b.trade_name || 'صنف'} — تشغيلة ${b.batch_no || '-'} — متبقي ${daysLeft} يوم`)
+            .join('\n') +
+          (farBatches.length > 6 ? `\n• و${farBatches.length - 6} تشغيلة أخرى` : '') +
+          '\nهل أنت متأكد أنك تريد تحويل بضاعة صالحة كمرتجع مورد؟'
+        : '';
       const confirm = await confirmDialog({
-        title: 'تحويل تشغيلات كمرتجع للموردين',
+        title: farBatches.length > 0 ? '⚠️ تحذير: مرتجع لتشغيلات غير قريبة الانتهاء' : 'تحويل تشغيلات كمرتجع للموردين',
         message: `تأكيد تحويل (${targetBatches.length}) تشغيلة بإجمالي قيمة (${totalReturnAmount.toFixed(
           2
-        )} ج.م) كمرتجع رسمي وخصمها من مديونية الموردين؟\n${supplierSummary}`,
-        confirmLabel: 'تحويل كمرتجع',
+        )} ج.م) كمرتجع رسمي وخصمها من مديونية الموردين؟\n${supplierSummary}${farWarning}`,
+        confirmLabel: farBatches.length > 0 ? 'نعم، تحويل رغم الصلاحية البعيدة' : 'تحويل كمرتجع',
         danger: true
       });
       if (!confirm) return;
@@ -312,7 +338,9 @@ export function ExpiryView({
       const manualTargets = targetBatches.filter((b) => b.is_manual || String(b.id).startsWith('MED-'));
       const purchaseTargets = targetBatches.filter((b) => !(b.is_manual || String(b.id).startsWith('MED-')));
       try {
-        await Promise.all(purchaseTargets.map((b) => sqliteService.deletePurchaseItem(b.id)));
+        await Promise.all(
+          purchaseTargets.map((b) => sqliteService.closeExpiredPurchaseBatch(b.id, { reduceSupplierDebt: true }))
+        );
         await Promise.all(manualTargets.map((b) => sqliteService.clearMedicineStockAndExpiry(b.medicine_id)));
       } catch (e) {
         console.warn('Failed to delete returned batches:', e);
@@ -338,8 +366,12 @@ export function ExpiryView({
           console.warn('Failed to record supplier return in audit:', e);
         }
 
+        // Never debit the same money twice: purchase-line batches were already
+        // credited back to the supplier inside closeExpiredPurchaseBatch(). The
+        // call still goes out (with a 0 delta when only purchase batches left)
+        // so the screens reload the real supplier balances from SQLite.
         if (onReturnToSupplier) {
-          onReturnToSupplier(supName, entry.amount);
+          onReturnToSupplier(supName, entry.manualAmount || 0);
         }
       }
 
@@ -445,8 +477,8 @@ export function ExpiryView({
             <div className="text-xl font-black text-emerald-400 flex items-baseline gap-1">
               <span>
                 {stats.totalAtRiskCost.toLocaleString('en-US', {
-                  minimumFractionDigits: 0,
-                  maximumFractionDigits: 0
+                  minimumFractionDigits: 2,
+                  maximumFractionDigits: 2
                 })}
               </span>
               <span className="text-[11px] font-bold text-slate-400">ج.م تكلفة</span>

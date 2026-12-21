@@ -22,7 +22,7 @@ import { hasPermission } from '../utils/permissions';
 import { sqliteService } from '../db/sqliteService';
 import { ReturnInvoiceModal } from './ReturnInvoiceModal';
 import { confirmDialog } from './ConfirmDialog';
-import { downloadCsvFile } from '../utils/csvExport';
+import { downloadXlsxRows } from '../utils/xlsxExport';
 import {
   toBusinessDateKey,
   buildShiftBusinessDayMap,
@@ -62,6 +62,7 @@ export function ReportsView({ currentUser }) {
   const [isSavingFe, setIsSavingFe] = useState(false);
 
   const canRefund = hasPermission(currentUser, 'canRefund');
+  const canViewProfits = hasPermission(currentUser, 'canViewProfits');
   const canManageFixedExpenses = hasPermission(currentUser, 'canManageSettings');
 
   const showToast = (msg) => {
@@ -239,9 +240,20 @@ export function ReportsView({ currentUser }) {
 
   // Net totals (gross invoices minus all refunds)
   const totalSales = Math.max(0, grossSales - totalRefundsAmount);
-  // Profit after deducting refunded profit proportion
+  // The returned goods go back on the shelf, so their cost leaves COGS too.
+  // Use the original invoice cost at the same ratio as the refunded amount so
+  // this screen matches the accounting statement to the piastre.
+  const refundedCostTotal = scopedRefunds.reduce((acc, ref) => {
+    const amount = Number(ref.refund_amount) || 0;
+    const invTotal = Number(ref.invoice_total) || 0;
+    const invCost = Number(ref.invoice_cost);
+    if (!Number.isFinite(invCost) || invCost <= 0 || invTotal <= 0) return acc;
+    return acc + invCost * Math.min(1, amount / invTotal);
+  }, 0);
   const profitMargin = grossSales > 0 ? (grossProfit / grossSales) : 0.25;
-  const netProfit = grossProfit - (totalRefundsAmount * profitMargin);
+  const fallbackRefundedCost = totalRefundsAmount * profitMargin;
+  const refundedCost = refundedCostTotal > 0 ? refundedCostTotal : fallbackRefundedCost;
+  const netProfit = grossProfit - (totalRefundsAmount - refundedCost);
 
   const invoicesCount = scopedInvoices.length;
   const avgInvoiceValue = invoicesCount > 0 ? totalSales / invoicesCount : 0;
@@ -283,7 +295,7 @@ export function ReportsView({ currentUser }) {
     return true;
   });
 
-  // Export Invoices Report to CSV (Blob-based + formula-injection safe)
+  // Export Invoices Report to a real Excel (.xlsx) workbook
   const handleExportCSV = () => {
     try {
       const headers = ['رقم الفاتورة', 'الوقت', 'الكاشير', 'العميل', 'طريقة الدفع', 'الإجمالي', 'الصافي'];
@@ -297,7 +309,7 @@ export function ReportsView({ currentUser }) {
         i.net_total || i.total || 0
       ]);
 
-      downloadCsvFile(`تقرير_المبيعات_${new Date().toISOString().slice(0, 10)}.csv`, headers, rows);
+      downloadXlsxRows(`تقرير_المبيعات_${new Date().toISOString().slice(0, 10)}.xlsx`, headers, rows, 'Sales');
       showToast('تم تصدير تقرير المبيعات بنجاح 📥');
     } catch (e) {
       showToast('حدث خطأ أثناء تصدير التقرير');
@@ -347,7 +359,7 @@ export function ReportsView({ currentUser }) {
             className="px-4 py-2 rounded-xl bg-[#17233A] hover:bg-[#202E4C] border border-[#23324D] text-slate-200 text-xs font-bold flex items-center gap-2 transition-all cursor-pointer"
           >
             <Download className="w-4 h-4 text-teal-400" />
-            <span>تصدير تقرير المبيعات (CSV)</span>
+            <span>تصدير تقرير المبيعات (Excel)</span>
           </button>
         </div>
       </div>
@@ -373,8 +385,8 @@ export function ReportsView({ currentUser }) {
             </div>
           </div>
 
-          {/* Net Profit + True Net Profit after Fixed Expenses */}
-          {(() => {
+          {/* Net Profit + True Net Profit after Fixed Expenses (hidden without canViewProfits) */}
+          {canViewProfits && (() => {
             const totalFixed = fixedExpenses.reduce((s, r) => s + (Number(r.amount) || 0), 0);
             const trueNetProfit = netProfit - totalFixed;
             return (
@@ -696,8 +708,32 @@ export function ReportsView({ currentUser }) {
 
                 <div className="bg-[#111A2B] p-2.5 rounded-xl border border-[#23324D]">
                   <span className="text-slate-400 block text-[11px] mb-1">حالة الفاتورة:</span>
-                  <span className={`font-bold text-sm block ${selectedInvoiceForModal.status === 'REFUNDED' ? 'text-rose-400' : 'text-emerald-400'}`}>
-                    {selectedInvoiceForModal.status === 'REFUNDED' ? 'تم استرجاعها' : 'مكتملة ومسددة'}
+                  <span className="font-bold text-sm block">
+                    {(() => {
+                      const inv = selectedInvoiceForModal;
+                      if (inv.status === 'REFUNDED') {
+                        return <span className="text-rose-400">تم استرجاعها</span>;
+                      }
+                      // Credit invoices: paid_credit is the deferred part at
+                      // sale time; the ledger is the fallback for older rows.
+                      const deferred = Number(inv.paid_credit) || 0;
+                      const ledgerRemaining = Number(inv.ledger_remaining) || 0;
+                      const method = String(inv.payment_method || '');
+                      const isCredit = method === 'آجل' || method === 'مختلط' || deferred > 0;
+                      const remaining = isCredit
+                        ? Math.max(0, deferred > 0 ? deferred : ledgerRemaining)
+                        : 0;
+                      if (remaining > 0.009) {
+                        const prepaid =
+                          (Number(inv.paid_cash) || 0) + (Number(inv.paid_card) || 0) > 0;
+                        return (
+                          <span className="text-amber-400">
+                            {prepaid ? 'مسددة جزئيًا' : 'آجلة'} — متبقي {remaining.toFixed(2)} ج.م
+                          </span>
+                        );
+                      }
+                      return <span className="text-emerald-400">مكتملة ومسددة</span>;
+                    })()}
                   </span>
                 </div>
               </div>

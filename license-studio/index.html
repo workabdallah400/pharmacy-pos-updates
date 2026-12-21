@@ -52,6 +52,7 @@
   <nav class="tabs" id="tabs">
     <button class="tab active" data-view="issue">① إصدار ترخيص</button>
     <button class="tab" data-view="revoke">② إلغاء ترخيص</button>
+    <button class="tab" data-view="reset">🔑 استعادة كلمة المرور</button>
     <button class="tab" data-view="revoked">③ الأجهزة الملغاة</button>
     <button class="tab" data-view="log">④ سجل التراخيص</button>
     <button class="tab" data-view="export">⑤ تصدير قائمة الإلغاء</button>
@@ -146,6 +147,76 @@
             لإيقافه حتى بدون إدخال العميل للرمز: اذهب إلى «تصدير قائمة الإلغاء» وصدّرها ثم ابنِ إصداراً جديداً.
           </p>
         </div>
+      </div>
+    </section>
+
+    <!-- 🔑 PASSWORD RESET (kept apart from licence issuing) -->
+    <section class="view" data-view="reset">
+      <div class="card">
+        <h2>كود استعادة كلمة المرور (مرة واحدة)</h2>
+        <p class="hint">
+          توليد هذا الكود <b>منفصل تماماً عن إصدار الترخيص</b>؛ فهو لا يغيّر الترخيص ولا يمدّه.
+          الكود موقّع بمفتاح الأداة، ومربوط بكود الصيدلية واسم المستخدم، ويُستخدم مرة واحدة فقط
+          وينتهي بعد المدة المحددة.
+        </p>
+
+        <label>طلب العميل (لصق اختياري لاستخراج البيانات)</label>
+        <div class="row" style="margin-top:0">
+          <input id="resetRequest" placeholder="الصق هنا الرسالة التي أرسلها العميل: كود الصيدلية + اسم المستخدم" autocomplete="off" />
+          <button class="btn ghost small" id="btnParseReset" type="button">استخراج</button>
+        </div>
+
+        <div class="grid2">
+          <div>
+            <label>كود الصيدلية</label>
+            <input id="resetMid" class="mono ltr" placeholder="EGYP-9B4C-D478-B27C" autocomplete="off" />
+          </div>
+          <div>
+            <label>اسم المستخدم المطلوب</label>
+            <input id="resetUser" class="mono ltr" placeholder="admin" autocomplete="off" />
+          </div>
+        </div>
+
+        <label>صلاحية الكود (بالأيام — من 1 إلى 7)</label>
+        <input id="resetDays" type="number" min="1" max="7" value="1" />
+
+        <div class="row">
+          <button class="btn primary" id="btnIssueReset">توليد كود الاستعادة</button>
+          <button class="btn ghost" id="btnResetClear">تفريغ</button>
+        </div>
+        <div id="resetMsg" class="msg"></div>
+
+        <div id="resetResult" class="result hidden">
+          <div class="result-head">
+            <span class="chip ok">تم التوقيع والتحقق ✓</span>
+            <span class="chip soft" id="resetMeta"></span>
+          </div>
+          <textarea id="resetToken" class="mono ltr token" readonly></textarea>
+          <div class="row">
+            <button class="btn primary" id="btnCopyReset">نسخ الكود</button>
+            <button class="btn ghost" id="btnCopyResetMsg">نسخ الرسالة الجاهزة للعميل</button>
+          </div>
+          <p class="hint">
+            أرسل الكود للعميل. يلصقه في صفحة «استعادة كلمة المرور» مع كلمة مرور جديدة،
+            ويُستهلك الكود فور نجاح العملية.
+          </p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>آخر أكواد الاستعادة</h2>
+          <button class="btn ghost small" id="btnRefreshResets">تحديث</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>كود الصيدلية</th><th>المستخدم</th><th>صدر في</th><th>ينتهي</th></tr>
+            </thead>
+            <tbody id="resetBody"></tbody>
+          </table>
+        </div>
+        <p class="hint">هذا السجل محلي على جهازك فقط، ويساعدك على معرفة الأكواد التي أصدرتها.</p>
       </div>
     </section>
 

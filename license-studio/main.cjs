@@ -131,8 +131,15 @@ function getState() {
   const loaded = loadPrivateKey();
   const log = readLog();
   const issued = log
-    .filter((row) => String(row.typ || '').toUpperCase() !== 'REVOKE')
+    .filter((row) => {
+      const typ = String(row.typ || '').toUpperCase();
+      return typ !== 'REVOKE' && typ !== 'PASSWORD_RESET';
+    })
     .slice(-300)
+    .reverse();
+  const passwordResets = log
+    .filter((row) => String(row.typ || '').toUpperCase() === 'PASSWORD_RESET')
+    .slice(-100)
     .reverse();
   const revoked = readRevocations().sort((a, b) => Number(b.iat || 0) - Number(a.iat || 0));
 
@@ -145,9 +152,14 @@ function getState() {
     kid: core.APP_PUBLIC_KEY.kid,
     projectDir: readSettings().projectDir || '',
     issued,
+    passwordResets,
     revoked,
     counts: {
-      issued: log.filter((row) => String(row.typ || '').toUpperCase() !== 'REVOKE').length,
+      issued: log.filter((row) => {
+        const typ = String(row.typ || '').toUpperCase();
+        return typ !== 'REVOKE' && typ !== 'PASSWORD_RESET';
+      }).length,
+      passwordResets: passwordResets.length,
       revoked: revoked.length
     }
   };
@@ -310,6 +322,41 @@ ipcMain.handle('license:revoke', async (_event, input) => {
       ]);
     }
     return { ok: true, token: result.token, payload: result.payload, entry: result.entry };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+});
+
+/* ------------------------- password reset codes -------------------------- */
+/* Kept apart from licence issuing: separate IPC channel, separate log type. */
+
+ipcMain.handle('password:issue-reset', async (_event, input) => {
+  const loaded = loadPrivateKey();
+  if (!loaded) return { ok: false, error: 'لم يتم استيراد المفتاح الخاص بعد.' };
+  try {
+    const result = core.issuePasswordResetToken(loaded.key, input || {});
+    appendLog({
+      issuedAt: new Date().toISOString(),
+      typ: 'PASSWORD_RESET',
+      mid: result.mid,
+      usr: result.username,
+      jti: result.payload.jti,
+      kid: result.payload.kid,
+      iat: result.payload.iat,
+      exp: result.payload.exp,
+      expDate: result.expiresAt
+    });
+    const check = core.inspectPasswordResetToken(loaded.key, result.token);
+    return {
+      ok: true,
+      token: result.token,
+      payload: result.payload,
+      username: result.username,
+      mid: result.mid,
+      expiresAt: result.expiresAt,
+      signatureValid: check.signatureValid,
+      matchesApp: check.matchesAppKey
+    };
   } catch (e) {
     return { ok: false, error: e.message };
   }

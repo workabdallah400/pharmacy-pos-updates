@@ -49,18 +49,26 @@
 }
 
 html.theme-light {
-  --surface-bg: #EEF2F6;
+  background-color: #F2F2F7 !important;
+  color-scheme: light;
+  /* Apple / iOS system look: grouped light background, white cards,
+     hairline separators, system-blue accent, no gradients */
+  --surface-bg: #F2F2F7;
   --surface-card: #FFFFFF;
-  --surface-elev: #F8FAFC;
-  --surface-hover: #E2E8F0;
-  --surface-border: #CBD5E1;
-  --surface-border-strong: #94A3B8;
-  --ink-primary: #0F172A;
-  --ink-secondary: #334155;
-  --ink-muted: #475569;
-  --accent-teal: #0F766E;
-  --scrollbar-track: #E2E8F0;
-  --scrollbar-thumb: #94A3B8;
+  --surface-elev: #F7F7FA;
+  --surface-hover: #ECECF1;
+  --surface-border: #E5E5EA;
+  --surface-border-strong: #D1D1D6;
+  --ink-primary: #1C1C1E;
+  --ink-secondary: #3C3C43;
+  --ink-muted: #8E8E93;
+  --accent-teal: #007AFF;
+  --scrollbar-track: #EFEFF4;
+  --scrollbar-thumb: #C7C7CC;
+  --glass-bg: rgba(255, 255, 255, 0.82);
+  --glass-border: rgba(60, 60, 67, 0.12);
+  --frame-top: #FFFFFF;
+  --frame-bottom: #F7F7FA;
 }
 
 @layer base {
@@ -104,21 +112,43 @@ html.theme-light body {
   color: var(--ink-primary) !important;
 }
 
+/* iOS grouped background: calm neutral, a touch brighter at the top */
+html.theme-light body {
+  background-image: linear-gradient(180deg, #F7F7FA 0%, #F2F2F7 42%, #EEEEF3 100%) !important;
+  background-attachment: fixed !important;
+}
+
 /* 1. Canvas & Page Backgrounds */
 html.theme-light .bg-\[\#0B1220\],
 html.theme-light .bg-\[\#080E1A\],
 html.theme-light .bg-\[\#09101D\],
 html.theme-light [class*="bg-[#0B1220]"] {
   background-color: var(--surface-bg) !important;
+  background-image: none !important;
 }
 
-/* 2. Primary Cards, Sidebars, Headers & Modals */
+/* The app shell and the main pane stay transparent so the aurora shows */
+html.theme-light .h-screen.w-screen,
+html.theme-light main,
+html.theme-light main.bg-\[\#0B1220\],
+html.theme-light .h-screen.w-screen.bg-\[\#0B1220\] {
+  background-color: transparent !important;
+  background-image: none !important;
+}
+
+/* 2. Cards, Sidebars, Headers & Modals — iOS material */
 html.theme-light .bg-\[\#111A2B\],
 html.theme-light .bg-\[\#0F172A\],
 html.theme-light [class*="bg-[#111A2B]"],
 html.theme-light [class*="bg-[#0F172A]"] {
-  background-color: var(--surface-card) !important;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+  background-color: rgba(255, 255, 255, 0.88) !important;
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  border-radius: 20px;
+  box-shadow:
+    0 0 0 0.5px rgba(60, 60, 67, 0.10),
+    0 1px 2px rgba(0, 0, 0, 0.03),
+    0 10px 30px -22px rgba(0, 0, 0, 0.18);
 }
 
 /* 3. Elevated Controls, Table Headers, Secondary Panels */
@@ -135,7 +165,7 @@ html.theme-light .bg-\[\#202E4C\],
 html.theme-light .bg-\[\#23324D\],
 html.theme-light .bg-slate-700,
 html.theme-light .bg-slate-800 {
-  background-color: #E2E8F0 !important;
+  background-color: #ECECF1 !important;
 }
 
 /* Hover States in Light Mode */
@@ -144,7 +174,7 @@ html.theme-light .hover\:bg-\[\#141E30\]:hover,
 html.theme-light .hover\:bg-\[\#1D2C48\]:hover,
 html.theme-light .hover\:bg-\[\#202E4C\]:hover,
 html.theme-light .hover\:bg-\[\#23324D\]:hover {
-  background-color: #E2E8F0 !important;
+  background-color: #ECECF1 !important;
 }
 
 /* 4. Borders & Dividers */
@@ -160,7 +190,7 @@ html.theme-light [class*="border-[#33476B]"] {
 }
 
 html.theme-light .divide-\[\#23324D\] > :not([hidden]) ~ :not([hidden]) {
-  border-color: #E2E8F0 !important;
+  border-color: #EFEFF4 !important;
 }
 
 /* 5. High-Contrast Typography on Light Surfaces */
@@ -170,61 +200,61 @@ html.theme-light .text-white {
 
 html.theme-light .text-slate-100,
 html.theme-light .text-slate-200 {
-  color: #1E293B !important;
+  color: #1C1C1E !important;
 }
 
 html.theme-light .text-slate-300 {
-  color: #334155 !important;
+  color: #3C3C43 !important;
 }
 
 html.theme-light .text-slate-400 {
-  color: #475569 !important;
+  color: #6C6C70 !important;
 }
 
 html.theme-light .text-slate-500 {
-  color: #64748B !important;
+  color: #8E8E93 !important;
 }
 
 /* Hover text contrast */
 html.theme-light .hover\:text-white:hover {
-  color: #0F172A !important;
+  color: #1C1C1E !important;
 }
 
-/* 6. Clinical Accent Colors (deep, legible hues on white/slate backgrounds) */
+/* 6. Accent Colors — iOS system hues */
 html.theme-light .text-teal-300,
 html.theme-light .text-teal-400 {
-  color: #0F766E !important;
+  color: #007AFF !important;
 }
 
 html.theme-light .text-emerald-300,
 html.theme-light .text-emerald-400 {
-  color: #047857 !important;
+  color: #28A745 !important;
 }
 
 html.theme-light .text-amber-300,
 html.theme-light .text-amber-400 {
-  color: #B45309 !important;
+  color: #C56A00 !important;
 }
 
 html.theme-light .text-rose-300,
 html.theme-light .text-rose-400,
 html.theme-light .text-red-300,
 html.theme-light .text-red-400 {
-  color: #BE123C !important;
+  color: #D70015 !important;
 }
 
 html.theme-light .text-sky-300,
 html.theme-light .text-sky-400,
 html.theme-light .text-cyan-300,
 html.theme-light .text-cyan-400 {
-  color: #0369A1 !important;
+  color: #0071A4 !important;
 }
 
 html.theme-light .text-purple-300,
 html.theme-light .text-purple-400,
 html.theme-light .text-indigo-300,
 html.theme-light .text-indigo-400 {
-  color: #6D28D9 !important;
+  color: #8944AB !important;
 }
 
 html.theme-light .text-blue-300,
@@ -232,24 +262,80 @@ html.theme-light .text-blue-400 {
   color: #1D4ED8 !important;
 }
 
-/* Soft Tinted Badges in Light Mode */
+/* Soft Tinted Badges — iOS translucent fills */
 html.theme-light [class*="bg-teal-500/"] {
-  background-color: rgba(13, 148, 136, 0.12) !important;
+  background-color: rgba(0, 122, 255, 0.12) !important;
 }
 html.theme-light [class*="bg-emerald-500/"] {
-  background-color: rgba(5, 150, 105, 0.12) !important;
+  background-color: rgba(52, 199, 89, 0.14) !important;
 }
 html.theme-light [class*="bg-rose-500/"],
 html.theme-light [class*="bg-red-500/"] {
-  background-color: rgba(225, 29, 72, 0.10) !important;
+  background-color: rgba(255, 59, 48, 0.12) !important;
 }
 html.theme-light [class*="bg-amber-500/"] {
-  background-color: rgba(217, 119, 6, 0.12) !important;
+  background-color: rgba(255, 149, 0, 0.14) !important;
 }
 html.theme-light [class*="bg-purple-500/"],
 html.theme-light [class*="bg-indigo-500/"],
 html.theme-light [class*="bg-blue-500/"] {
-  background-color: rgba(59, 130, 246, 0.10) !important;
+  background-color: rgba(88, 86, 214, 0.12) !important;
+}
+
+/* 7. Action buttons become flat iOS fills (no gradients) */
+html.theme-light .bg-teal-600,
+html.theme-light .bg-teal-500 {
+  background-color: #007AFF !important;
+  background-image: none !important;
+}
+
+html.theme-light .bg-teal-700 {
+  background-color: #0062CC !important;
+  background-image: none !important;
+}
+
+html.theme-light .hover\:bg-teal-500:hover,
+html.theme-light .hover\:bg-teal-600:hover {
+  background-color: #0062CC !important;
+  background-image: none !important;
+}
+
+html.theme-light [class*="bg-gradient-to-"][class*="from-rose-"][class*="text-white"],
+html.theme-light [class*="bg-gradient-to-"][class*="from-rose-"][class*="text-slate-950"],
+html.theme-light [class*="bg-gradient-to-"][class*="from-red-"][class*="text-white"],
+html.theme-light [class*="bg-gradient-to-"][class*="from-red-"][class*="text-slate-950"] {
+  background-image: none !important;
+  background-color: #FF3B30 !important;
+}
+
+html.theme-light [class*="bg-gradient-to-"][class*="from-amber-"][class*="text-white"],
+html.theme-light [class*="bg-gradient-to-"][class*="from-amber-"][class*="text-slate-950"],
+html.theme-light [class*="bg-gradient-to-"][class*="from-orange-"][class*="text-white"],
+html.theme-light [class*="bg-gradient-to-"][class*="from-orange-"][class*="text-slate-950"] {
+  background-image: none !important;
+  background-color: #FF9500 !important;
+}
+
+html.theme-light [class*="bg-gradient-to-"][class*="from-purple-"][class*="text-white"],
+html.theme-light [class*="bg-gradient-to-"][class*="from-purple-"][class*="text-slate-950"],
+html.theme-light [class*="bg-gradient-to-"][class*="from-indigo-"][class*="text-white"],
+html.theme-light [class*="bg-gradient-to-"][class*="from-indigo-"][class*="text-slate-950"],
+html.theme-light [class*="bg-gradient-to-"][class*="from-blue-"][class*="text-white"],
+html.theme-light [class*="bg-gradient-to-"][class*="from-blue-"][class*="text-slate-950"] {
+  background-image: none !important;
+  background-color: #5856D6 !important;
+}
+
+html.theme-light [class*="bg-gradient-to-"][class*="from-emerald-"][class*="text-white"],
+html.theme-light [class*="bg-gradient-to-"][class*="from-emerald-"][class*="text-slate-950"] {
+  background-image: none !important;
+  background-color: #34C759 !important;
+}
+
+html.theme-light [class*="bg-gradient-to-"][class*="from-teal-"][class*="text-white"],
+html.theme-light [class*="bg-gradient-to-"][class*="from-teal-"][class*="text-slate-950"] {
+  background-image: none !important;
+  background-color: #007AFF !important;
 }
 
 /* 7. Preserve Crisp Pure White Text on Solid/Gradient Action Buttons & Banners */
@@ -289,42 +375,210 @@ html.theme-light :is(
   color: #FFFFFF !important;
 }
 
-/* Dark-on-bright buttons (e.g. bright teal checkout CTA with text-slate-950) */
+/* Dark-on-bright buttons (iOS fills read best with white text) */
 html.theme-light .text-slate-950 {
-  color: #042F2E !important;
+  color: #FFFFFF !important;
 }
 
-/* 8. Form Inputs, Selects & Textareas in Light Mode */
+/* 8. Form Fields — iOS filled style */
 html.theme-light input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
 html.theme-light select,
 html.theme-light textarea {
+  background-color: #F2F2F7 !important;
+  color: #1C1C1E !important;
+  border-color: transparent !important;
+  border-radius: 12px;
+}
+
+html.theme-light input:focus,
+html.theme-light select:focus,
+html.theme-light textarea:focus {
   background-color: #FFFFFF !important;
-  color: #0F172A !important;
-  border-color: #CBD5E1 !important;
+  border-color: #007AFF !important;
+  box-shadow: 0 0 0 4px rgba(0, 122, 255, 0.14) !important;
 }
 
 html.theme-light input::placeholder,
 html.theme-light textarea::placeholder {
-  color: #64748B !important;
+  color: #8E8E93 !important;
 }
 
 html.theme-light select option {
   background-color: #FFFFFF;
-  color: #0F172A;
+  color: #1C1C1E;
 }
 
-/* Modal Backdrop in Light Mode (soft neutral scrim instead of pitch black) */
+/* Modal Backdrop in Light Mode */
 html.theme-light .bg-black\/75,
 html.theme-light .bg-black\/80,
 html.theme-light .bg-black\/70 {
-  background-color: rgba(15, 23, 42, 0.48) !important;
+  background-color: rgba(0, 0, 0, 0.30) !important;
 }
 
-/* Soften dark-card shadows in Light Mode */
+/* iOS sheets float on a soft ambient shadow */
 html.theme-light .shadow-card-dark,
 html.theme-light .shadow-2xl,
 html.theme-light .shadow-xl {
-  box-shadow: 0 10px 25px -5px rgba(15, 23, 42, 0.12), 0 4px 10px -4px rgba(15, 23, 42, 0.08) !important;
+  box-shadow: 0 24px 60px -18px rgba(0, 0, 0, 0.28), 0 6px 16px -8px rgba(0, 0, 0, 0.14) !important;
+}
+
+/* ======================================================== */
+/* iOS MATERIALS — translucent chrome, hairline separators    */
+/* ======================================================== */
+html.theme-light .app-sidebar {
+  background-color: rgba(249, 249, 251, 0.86) !important;
+  background-image: none !important;
+  backdrop-filter: blur(30px) saturate(180%);
+  -webkit-backdrop-filter: blur(30px) saturate(180%);
+  border-radius: 0 !important;
+  border-left-color: rgba(60, 60, 67, 0.14) !important;
+  box-shadow: none !important;
+}
+
+html.theme-light .app-header {
+  background-color: rgba(255, 255, 255, 0.80) !important;
+  background-image: none !important;
+  backdrop-filter: blur(30px) saturate(180%);
+  -webkit-backdrop-filter: blur(30px) saturate(180%);
+  border-radius: 0 !important;
+  border-bottom-color: rgba(60, 60, 67, 0.14) !important;
+  box-shadow: none !important;
+}
+
+/* Chips and inner boxes inside the chrome look like iOS capsules */
+html.theme-light :is(.app-sidebar, .app-header) :is(
+  .bg-\[\#111A2B\],
+  .bg-\[\#17233A\],
+  .bg-\[\#0E1524\],
+  .bg-\[\#0B1220\],
+  .bg-\[\#1D2B47\]
+),
+html.theme-light :is(.app-sidebar, .app-header) [class*="bg-[#111A2B]"],
+html.theme-light :is(.app-sidebar, .app-header) [class*="bg-[#17233A]"] {
+  background-color: rgba(255, 255, 255, 0.92) !important;
+  background-image: none !important;
+  border-radius: 14px !important;
+  box-shadow: 0 0 0 0.5px rgba(60, 60, 67, 0.12) !important;
+}
+
+html.theme-light :is(.app-sidebar, .app-header) :is(.border-\[\#23324D\], .border-\[\#33476B\]) {
+  border-color: rgba(60, 60, 67, 0.12) !important;
+}
+
+/* Active nav item — iOS filled accent row */
+html.theme-light .app-sidebar button[aria-current="page"] {
+  background-color: #007AFF !important;
+  background-image: none !important;
+  border-color: transparent !important;
+  box-shadow: 0 10px 22px -12px rgba(0, 122, 255, 0.85) !important;
+}
+
+html.theme-light .app-sidebar button[aria-current="page"],
+html.theme-light .app-sidebar button[aria-current="page"] span,
+html.theme-light .app-sidebar button[aria-current="page"] svg,
+html.theme-light .app-sidebar button[aria-current="page"] :is(.text-white, .text-slate-200, .text-slate-300, .text-slate-400, .text-teal-300, .text-teal-400) {
+  color: #FFFFFF !important;
+}
+
+html.theme-light .app-sidebar button[aria-current="page"] [class*="bg-teal-500/"] {
+  background-color: rgba(255, 255, 255, 0.22) !important;
+}
+
+html.theme-light .app-sidebar button[aria-current="page"] .bg-teal-400 {
+  background-color: #FFFFFF !important;
+}
+
+html.theme-light .app-sidebar button[aria-current="page"] [class*="from-teal-"] {
+  background-color: transparent !important;
+  background-image: none !important;
+}
+
+/* Sidebar rows get iOS-style press feedback */
+html.theme-light .app-sidebar button:not([aria-current="page"]):active {
+  background-color: rgba(120, 120, 128, 0.16) !important;
+}
+
+/* ======================================================== */
+/* DATA TABLES — clear text + a background that reveals data */
+/* (accounts statements, journals, inventory & financials)   */
+/* ======================================================== */
+.acc-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 12px;
+}
+
+.acc-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: #16233A;
+  color: #CBD5E1;
+  font-weight: 800;
+  font-size: 11px;
+  padding: 9px 10px;
+  border-bottom: 1px solid #2A3B5A;
+  user-select: none;
+}
+
+.acc-table tbody td {
+  padding: 8px 10px;
+  border-bottom: 1px solid rgba(35, 50, 77, 0.65);
+  color: #E2E8F0;
+}
+
+.acc-table tbody tr:nth-child(even) {
+  background: rgba(148, 163, 184, 0.06);
+}
+
+.acc-table tbody tr:hover {
+  background: rgba(20, 184, 166, 0.12);
+}
+
+/* Dark gradient headers on the early screens (activation / setup / forced
+   password change) become flat white surfaces in light mode. */
+html.theme-light [class*="bg-gradient-to-"][class*="from-[#17233A]"] {
+  background-image: none !important;
+  background-color: transparent !important;
+  border-bottom-color: #E5E5EA !important;
+}
+
+/* iOS stat cards: white surface, hairline edge, colour carried by the number */
+html.theme-light .ios-stat {
+  background-color: #FFFFFF !important;
+  border-color: #E5E5EA !important;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+}
+
+html.theme-light .ios-stat .font-mono {
+  letter-spacing: -0.01em;
+}
+
+/* Light mode: iOS grouped table */
+html.theme-light .acc-table thead th {
+  background: #F7F7FA !important;
+  color: #8E8E93 !important;
+  font-weight: 600 !important;
+  border-bottom: 1px solid #E5E5EA !important;
+}
+
+html.theme-light .acc-table tbody td {
+  color: #1C1C1E !important;
+  border-bottom: 1px solid #EFEFF4 !important;
+}
+
+html.theme-light .acc-table tbody tr:nth-child(even) {
+  background: transparent !important;
+}
+
+html.theme-light .acc-table tbody tr:hover {
+  background: #F2F7FF !important;
+}
+
+html.theme-light .acc-table tbody td.text-white,
+html.theme-light .acc-table tbody td .text-white {
+  color: #1C1C1E !important;
 }
 
 /* ======================================================== */

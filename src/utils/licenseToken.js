@@ -195,7 +195,7 @@ export function decodeToken(token) {
 /**
  * Verifies Ed25519 digital signature using WebCrypto or Node.js crypto fallback.
  */
-async function verifyEd25519Signature(jwkPublicKey, signatureBytes, messageBytes) {
+export async function verifyEd25519Signature(jwkPublicKey, signatureBytes, messageBytes) {
   // 1. Try standard WebCrypto API
   const subtle = (typeof crypto !== 'undefined' && crypto.subtle)
     ? crypto.subtle
@@ -218,8 +218,10 @@ async function verifyEd25519Signature(jwkPublicKey, signatureBytes, messageBytes
         signatureBytes,
         messageBytes
       );
-      // WebCrypto succeeded and returned a definitive boolean — do not fall through on false.
-      return Boolean(ok);
+      if (ok) return true;
+      // A definitive `false` from WebCrypto usually means a bad signature, but
+      // some Chromium builds reject signatures that Node accepts. Ask the
+      // Electron main process (real Node crypto) before failing the pharmacy.
     } catch (e) {
       // Fall through to node crypto / electron fallback only if WebCrypto Ed25519 is unsupported
     }

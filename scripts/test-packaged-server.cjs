@@ -26,7 +26,7 @@ const { spawn } = require('child_process');
 const root = path.resolve(__dirname, '..');
 const asarPath = path.join(root, 'dist-installer', 'win-unpacked', 'resources', 'app.asar');
 const PORT = Number(process.env.SMOKE_PORT || 4199);
-const TOKEN = process.env.SMOKE_TOKEN || '';
+let TOKEN = process.env.SMOKE_TOKEN || '';
 
 let pass = 0;
 let fail = 0;
@@ -39,8 +39,9 @@ function check(name, ok, extra = '') {
 
 function get(pathname) {
   return new Promise((resolve) => {
+    const headers = TOKEN ? { 'x-report-token': TOKEN } : {};
     const req = http.get(
-      { host: '127.0.0.1', port: PORT, path: pathname, timeout: 20000 },
+      { host: '127.0.0.1', port: PORT, path: pathname, headers, timeout: 20000 },
       (res) => {
         let body = '';
         res.on('data', (chunk) => { body += chunk; });
@@ -115,6 +116,12 @@ function waitForServer(timeoutMs = 30000) {
 
   try {
     await waitForServer();
+    // The report server enforces a token since v1.5.15; when none was passed
+    // explicitly it generates one in <dataDir>/report-token.txt.
+    if (!TOKEN) {
+      const tokenFile = path.join(dataDir, 'report-token.txt');
+      if (fs.existsSync(tokenFile)) TOKEN = fs.readFileSync(tokenFile, 'utf8').trim();
+    }
     console.log('\n— routes —');
     const health = await get('/health');
     check('/health', health.status === 200, `status ${health.status}`);

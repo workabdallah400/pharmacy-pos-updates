@@ -33,7 +33,8 @@ export function getElectronBridge() {
               }
             } catch (_) {}
           },
-          getHardwareMachineId: () => ''
+          getHardwareMachineId: () => '',
+          getMachineId: () => ''
         };
       }
     }
@@ -50,6 +51,23 @@ export function getHardwareMachineId() {
     const bridge = getElectronBridge();
     if (bridge && typeof bridge.getHardwareMachineId === 'function') {
       return String(bridge.getHardwareMachineId() || '').trim();
+    }
+  } catch (_) {}
+  return '';
+}
+
+/**
+ * Fixed machine ID persisted in `<userData>/machine-id.json` by the Electron
+ * main process. Unlike the hardware fingerprint it never changes after an app
+ * update, so the licence keeps working without a new activation code.
+ *
+ * @param {string} legacyId ID previously stored in localStorage, adopted once.
+ */
+export function getMachineIdFromBridge(legacyId = '', licenseMid = '') {
+  try {
+    const bridge = getElectronBridge();
+    if (bridge && typeof bridge.getMachineId === 'function') {
+      return String(bridge.getMachineId(legacyId, licenseMid) || '').trim();
     }
   } catch (_) {}
   return '';

@@ -3,6 +3,7 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const { getHardwareMachineId } = require('./hardwareId.cjs');
+const { resolveMachineId } = require('./machineIdentity.cjs');
 const backupRestore = require('./backupRestore.cjs');
 const estockBackup = require('./estockBackup.cjs');
 const dbStorage = require('./dbStorage.cjs');
@@ -131,6 +132,69 @@ ipcMain.on('security:get-hardware-id', (event) => {
   }
 });
 
+/**
+ * Fixed machine ID (persisted in `userData/machine-id.json`).
+ * `legacyId` is the ID the previous version had stored in localStorage; it is
+ * adopted on the first run of this version so an activated pharmacy never has
+ * to request a new code after an update.
+ */
+ipcMain.on('security:get-machine-id', (event, legacyId, licenseMid) => {
+  try {
+    const resolved = resolveMachineId(app.getPath('userData'), {
+      legacyId: typeof legacyId === 'string' ? legacyId : '',
+      licenseMid: typeof licenseMid === 'string' ? licenseMid : ''
+    });
+    event.returnValue = resolved.id || '';
+  } catch (_) {
+    event.returnValue = '';
+  }
+});
+
+/**
+ * Durable licence copy (`userData/license.json`).
+ * The SQLite table and localStorage can be reset by a bad update, a profile
+ * cleanup or a corrupted database, which used to force the pharmacy to ask for
+ * a new activation key after every release. This file lives in userData (which
+ * installers never touch) and is the last-resort source for reactivation.
+ */
+function licenseFilePath() {
+  return path.join(app.getPath('userData'), 'license.json');
+}
+
+ipcMain.on('license:load', (event) => {
+  try {
+    const file = licenseFilePath();
+    if (!fs.existsSync(file)) {
+      event.returnValue = '';
+      return;
+    }
+    const raw = fs.readFileSync(file, 'utf8');
+    const parsed = JSON.parse(raw);
+    event.returnValue = parsed && parsed.license_key ? raw : '';
+  } catch (_) {
+    event.returnValue = '';
+  }
+});
+
+ipcMain.on('license:save', (event, json) => {
+  try {
+    const text = typeof json === 'string' ? json : JSON.stringify(json || {});
+    const parsed = JSON.parse(text);
+    if (!parsed || !parsed.license_key) {
+      event.returnValue = false;
+      return;
+    }
+    const file = licenseFilePath();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.tmp`;
+    fs.writeFileSync(tmp, text, { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, file);
+    event.returnValue = true;
+  } catch (_) {
+    event.returnValue = false;
+  }
+});
+
 ipcMain.on('security:verify-ed25519', (event, { jwkPublicKey, signatureBytes, messageBytes } = {}) => {
   try {
     if (!jwkPublicKey || jwkPublicKey.kty !== 'OKP' || jwkPublicKey.crv !== 'Ed25519' || !jwkPublicKey.x) {
@@ -253,6 +317,26 @@ let updateState = {
   message: '',
   feedUrl: 'github:workabdallah400/pharmacy-pos-updates'
 };
+
+function compareVersions(a, b) {
+  const parse = (raw) => {
+    const [core, pre = ''] = String(raw || '').replace(/^v/i, '').trim().split('-');
+    const nums = core.split('.').map((part) => Number.parseInt(part, 10) || 0);
+    return { nums, pre };
+  };
+  const left = parse(a);
+  const right = parse(b);
+  const len = Math.max(left.nums.length, right.nums.length);
+  for (let i = 0; i < len; i += 1) {
+    const diff = (left.nums[i] || 0) - (right.nums[i] || 0);
+    if (diff !== 0) return diff > 0 ? 1 : -1;
+  }
+  // A release without prerelease tag is newer than one with a prerelease tag.
+  if (left.pre === right.pre) return 0;
+  if (!left.pre) return 1;
+  if (!right.pre) return -1;
+  return left.pre.localeCompare(right.pre);
+}
 
 function isMandatoryReleaseInfo(info) {
   if (!info) return false;
@@ -445,17 +529,22 @@ async function performUpdateCheck() {
     updater.setFeedURL(GITHUB_UPDATE_PROVIDER);
     const result = await updater.checkForUpdates();
     const info = result && result.updateInfo ? result.updateInfo : null;
-    const available = !!(info && info.version && info.version !== app.getVersion());
+    const available = !!(info && info.version && compareVersions(info.version, app.getVersion()) > 0);
     const mandatory = available ? isMandatoryReleaseInfo(info) : false;
     updateState = {
       ...updateState,
       status: available ? 'available' : 'not-available',
-      version: info ? info.version : null,
+      version: available ? info.version : null,
       mandatory,
       message: available ? `يتوفر إصدار ${info.version}` : 'أنت على آخر إصدار من GitHub'
     };
     broadcastUpdateState();
-    return { available, mandatory: updateState.mandatory, version: info ? info.version : null, currentVersion: app.getVersion() };
+    return {
+      available,
+      mandatory: updateState.mandatory,
+      version: available ? info.version : null,
+      currentVersion: app.getVersion()
+    };
   } catch (err) {
     updateState = {
       ...updateState,
@@ -891,7 +980,9 @@ ipcMain.handle('backup:inspect-sqlite', async (_event, filePath) => {
   }
   try {
     let expectedMachineId = '';
-    try { expectedMachineId = getHardwareMachineId(); } catch (_) {}
+    try {
+      expectedMachineId = resolveMachineId(app.getPath('userData')).id || getHardwareMachineId();
+    } catch (_) {}
     const info = await backupRestore.inspectSqlite(file, { expectedMachineId });
     return { ok: true, info };
   } catch (e) {

@@ -4,9 +4,8 @@ import {
   Crown, Stethoscope, User, Lock, AlertCircle, RefreshCw, KeyRound
 } from 'lucide-react';
 import { sqliteService } from '../db/sqliteService';
-import { getMachineId, getLicenseRecoveryHash } from '../utils/licenseManager';
 
-export function LoginScreen({ onLoginSuccess }) {
+export function LoginScreen({ onLoginSuccess, onForgotPassword }) {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -16,13 +15,6 @@ export function LoginScreen({ onLoginSuccess }) {
   const [dbReady, setDbReady] = useState(false);
   const [recentUsers, setRecentUsers] = useState([]);
   const [failedAttempts, setFailedAttempts] = useState(0);
-  const [recoveryCode, setRecoveryCode] = useState('');
-  const [newPassword, setNewPassword] = useState('');
-  const [confirmNewPassword, setConfirmNewPassword] = useState('');
-  const [recoveryError, setRecoveryError] = useState('');
-  const [isResetting, setIsResetting] = useState(false);
-  const [showResetNewPass, setShowResetNewPass] = useState(false);
-  const [showResetConfirmPass, setShowResetConfirmPass] = useState(false);
 
   const usernameRef = useRef(null);
 
@@ -85,64 +77,11 @@ export function LoginScreen({ onLoginSuccess }) {
     }
   };
 
-  const handleRecoveryReset = async (e) => {
-    e?.preventDefault();
-    setRecoveryError('');
-    if (!recoveryCode.trim()) {
-      setRecoveryError('يرجى إدخال كود إعادة تعيين كلمة السر.');
-      return;
-    }
-    if (!newPassword) {
-      setRecoveryError('يرجى إدخال كلمة المرور الجديدة.');
-      return;
-    }
-    if (newPassword !== confirmNewPassword) {
-      setRecoveryError('كلمة المرور الجديدة وتأكيدها غير متطابقتين.');
-      return;
-    }
-
-    setIsResetting(true);
-    try {
-      const res = await sqliteService.resetPasswordWithRecoveryCode({
-        username: username.trim(),
-        recoveryCode: recoveryCode.trim(),
-        newPassword,
-        machineId: getMachineId(),
-        expectedRkh: getLicenseRecoveryHash()
-      });
-      if (!res.success) {
-        setRecoveryError(res.error || 'تعذر إعادة تعيين كلمة المرور.');
-        return;
-      }
-
-      const loginRes = await sqliteService.loginUser(res.username, newPassword);
-      if (loginRes.success) {
-        setFailedAttempts(0);
-        setRecoveryCode('');
-        setNewPassword('');
-        setConfirmNewPassword('');
-        setRecoveryError('');
-        setIsSuccess(true);
-        onLoginSuccess(loginRes.user);
-      } else {
-        setRecoveryError(loginRes.error || 'تم تغيير كلمة المرور، يرجى تسجيل الدخول.');
-      }
-    } catch (err) {
-      setRecoveryError('حدث خطأ أثناء إعادة تعيين كلمة المرور. حاول مجدداً.');
-    } finally {
-      setIsResetting(false);
-    }
-  };
-
   const handleQuickSelect = (user) => {
     setUsername(user.username);
     setPassword('');
     setErrorMessage('');
     setFailedAttempts(0);
-    setRecoveryCode('');
-    setNewPassword('');
-    setConfirmNewPassword('');
-    setRecoveryError('');
     setTimeout(() => {
       document.getElementById('login-password-input')?.focus();
     }, 50);
@@ -180,19 +119,19 @@ export function LoginScreen({ onLoginSuccess }) {
       </header>
 
       {/* Login Card */}
-      <main className="relative z-10 w-full max-w-md my-auto space-y-4">
+      <main className="relative z-10 w-full max-w-md my-auto space-y-3">
 
         {/* Quick User Select Tiles */}
         {recentUsers.length > 0 && (
           <div>
-            <p className="text-xs text-slate-400 font-bold mb-2 text-center">اختر حسابك للدخول السريع:</p>
-            <div className="grid grid-cols-3 gap-2">
+            <p className="text-[11px] text-slate-400 font-bold mb-2 text-center">اختر حسابك للدخول السريع</p>
+            <div className="flex flex-wrap justify-center gap-2">
               {recentUsers.map((u) => (
                 <button
                   key={u.id}
                   type="button"
                   onClick={() => handleQuickSelect(u)}
-                  className={`p-3 rounded-2xl border text-center transition-all flex flex-col items-center gap-1.5 cursor-pointer ${
+                  className={`w-[104px] p-2.5 rounded-2xl border text-center transition-all flex flex-col items-center gap-1 cursor-pointer ${
                     username === u.username
                       ? 'bg-teal-500/15 border-teal-500/60 shadow-glow-teal'
                       : 'bg-[#17233A]/60 border-[#23324D] hover:border-teal-500/40 hover:bg-[#17233A]'
@@ -222,7 +161,7 @@ export function LoginScreen({ onLoginSuccess }) {
             {/* Username Field */}
             <div className="space-y-1.5">
               <label className="block text-xs font-bold text-slate-300">
-                اسم المستخدم (Username)
+                اسم المستخدم
               </label>
               <div className="relative">
                 <div className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400">
@@ -235,7 +174,6 @@ export function LoginScreen({ onLoginSuccess }) {
                   onChange={(e) => {
                     setUsername(e.target.value);
                     setErrorMessage('');
-                    setRecoveryError('');
                   }}
                   placeholder="أدخل اسم المستخدم..."
                   autoComplete="username"
@@ -248,7 +186,7 @@ export function LoginScreen({ onLoginSuccess }) {
             {/* Password Field */}
             <div className="space-y-1.5">
               <label className="block text-xs font-bold text-slate-300">
-                كلمة المرور (Password)
+                كلمة المرور
               </label>
               <div className="relative">
                 <div className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400">
@@ -277,7 +215,7 @@ export function LoginScreen({ onLoginSuccess }) {
             </div>
 
             {/* Error / Success Message */}
-            <div className="min-h-[24px] space-y-1.5">
+            <div className="min-h-[18px] space-y-1.5">
               {errorMessage && (
                 <div className="flex items-center gap-2 text-rose-400 text-xs font-medium bg-rose-500/10 border border-rose-500/30 px-3 py-2 rounded-xl">
                   <AlertCircle className="w-4 h-4 shrink-0" />
@@ -314,107 +252,38 @@ export function LoginScreen({ onLoginSuccess }) {
               </span>
             </button>
 
+            {/* Forgot password → dedicated recovery page */}
+            <button
+              type="button"
+              onClick={() => onForgotPassword?.(username.trim())}
+              disabled={isLoading || isSuccess}
+              className="w-full text-center text-xs font-bold text-slate-400 hover:text-amber-300 transition-colors py-1"
+            >
+              نسيت كلمة المرور؟
+            </button>
+
           </form>
         </div>
 
         {/* Standalone Recovery Code Card after 3 failed password attempts */}
         {failedAttempts >= 3 && !isSuccess && (
-          <div className="bg-[#111A2B] border border-amber-500/40 rounded-3xl p-5 shadow-card-dark space-y-4">
-            <div className="flex items-start gap-2.5 bg-amber-500/10 border border-amber-500/30 text-amber-200 px-3.5 py-2.5 rounded-2xl text-xs font-bold leading-relaxed">
-              <KeyRound className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-              <span>تم إدخال كلمة المرور 3 مرات بشكل غير صحيح — أدخل كود إعادة تعيين كلمة السر الخاص بالصيدلية</span>
+          <div className="bg-[#111A2B] border border-amber-500/40 rounded-3xl p-4 shadow-card-dark flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center shrink-0">
+              <KeyRound className="w-5 h-5 text-amber-400" />
             </div>
-
-            <form onSubmit={handleRecoveryReset} className="space-y-3">
-              <div className="space-y-1.5">
-                <label htmlFor="recovery-code-input" className="block text-xs font-bold text-slate-300">
-                  كود إعادة تعيين كلمة السر
-                </label>
-                <input
-                  id="recovery-code-input"
-                  type="text"
-                  value={recoveryCode}
-                  onChange={(e) => { setRecoveryCode(e.target.value); setRecoveryError(''); }}
-                  placeholder="أدخل كود إعادة تعيين كلمة السر..."
-                  className="w-full bg-[#0B1220] border border-[#23324D] focus:border-amber-400 rounded-xl px-4 py-2.5 text-sm text-white font-medium focus:outline-none focus:ring-1 focus:ring-amber-500/30 placeholder:text-slate-400 transition-colors"
-                  disabled={isResetting}
-                />
+            <div className="min-w-0 flex-1">
+              <div className="text-xs font-black text-amber-200">نسيت كلمة المرور؟</div>
+              <div className="text-[11px] text-slate-400 mt-0.5 leading-relaxed">
+                افتح صفحة الاستعادة، انسخ كود الصيدلية واسم المستخدم وأرسلهما للمالك، ثم أدخل الكود الذي يصلك.
               </div>
-
-              <div className="space-y-1.5">
-                <label htmlFor="recovery-new-password" className="block text-xs font-bold text-slate-300">
-                  كلمة المرور الجديدة
-                </label>
-                <div className="relative">
-                  <input
-                    id="recovery-new-password"
-                    type={showResetNewPass ? 'text' : 'password'}
-                    value={newPassword}
-                    onChange={(e) => { setNewPassword(e.target.value); setRecoveryError(''); }}
-                    placeholder="أدخل كلمة المرور الجديدة..."
-                    autoComplete="new-password"
-                    className="w-full bg-[#0B1220] border border-[#23324D] focus:border-amber-400 rounded-xl pr-4 pl-11 py-2.5 text-sm text-white font-medium focus:outline-none focus:ring-1 focus:ring-amber-500/30 placeholder:text-slate-400 transition-colors"
-                    disabled={isResetting}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowResetNewPass((prev) => !prev)}
-                    className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-amber-400 transition-colors"
-                    aria-label="إظهار أو إخفاء كلمة المرور الجديدة"
-                    aria-pressed={showResetNewPass}
-                  >
-                    {showResetNewPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-              </div>
-
-              <div className="space-y-1.5">
-                <label htmlFor="recovery-confirm-password" className="block text-xs font-bold text-slate-300">
-                  تأكيد كلمة المرور الجديدة
-                </label>
-                <div className="relative">
-                  <input
-                    id="recovery-confirm-password"
-                    type={showResetConfirmPass ? 'text' : 'password'}
-                    value={confirmNewPassword}
-                    onChange={(e) => { setConfirmNewPassword(e.target.value); setRecoveryError(''); }}
-                    placeholder="أعد إدخال كلمة المرور الجديدة..."
-                    autoComplete="new-password"
-                    className="w-full bg-[#0B1220] border border-[#23324D] focus:border-amber-400 rounded-xl pr-4 pl-11 py-2.5 text-sm text-white font-medium focus:outline-none focus:ring-1 focus:ring-amber-500/30 placeholder:text-slate-400 transition-colors"
-                    disabled={isResetting}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowResetConfirmPass((prev) => !prev)}
-                    className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-amber-400 transition-colors"
-                    aria-label="إظهار أو إخفاء تأكيد كلمة المرور"
-                    aria-pressed={showResetConfirmPass}
-                  >
-                    {showResetConfirmPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-              </div>
-
-              {recoveryError && (
-                <div className="flex items-center gap-2 text-rose-400 text-xs font-medium bg-rose-500/10 border border-rose-500/30 px-3 py-2 rounded-xl">
-                  <AlertCircle className="w-4 h-4 shrink-0" />
-                  <span>{recoveryError}</span>
-                </div>
-              )}
-
-              <button
-                type="submit"
-                disabled={isResetting}
-                className="w-full py-3 rounded-2xl font-black text-sm flex items-center justify-center gap-2 transition-all shadow-lg cursor-pointer bg-gradient-to-l from-amber-600 to-orange-600 hover:from-amber-500 hover:to-orange-500 text-white shadow-amber-900/30 disabled:opacity-50 disabled:cursor-not-allowed"
-              >
-                {isResetting ? (
-                  <RefreshCw className="w-4 h-4 animate-spin" />
-                ) : (
-                  <KeyRound className="w-4 h-4" />
-                )}
-                <span>{isResetting ? 'جاري التعيين والدخول...' : 'تعيين كلمة المرور والدخول'}</span>
-              </button>
-            </form>
+            </div>
+            <button
+              type="button"
+              onClick={() => onForgotPassword?.(username.trim())}
+              className="shrink-0 px-3 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-200 text-[11px] font-black transition-colors"
+            >
+              استعادة
+            </button>
           </div>
         )}
       </main>

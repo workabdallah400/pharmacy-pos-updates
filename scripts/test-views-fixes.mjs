@@ -39,11 +39,11 @@ await test('csvExport preserves # invoice numbers, escapes quotes, and neutraliz
   assert.ok(csv.includes('"#INV-1"') && csv.includes('"#INV-2"'), 'All rows including # must be intact');
 });
 
-await test('ReportsView includes paid_card in grossVisa, fixes +-profit, uses Blob CSV export, and locks refund button', () => {
+await test('ReportsView includes paid_card in grossVisa, fixes +-profit, uses real XLSX export, and locks refund button', () => {
   const src = fs.readFileSync(path.join(ROOT, 'src', 'components', 'ReportsView.jsx'), 'utf8');
   assert.match(src, /i\.payment_method === ['"]مختلط['"]\) return acc \+ \(Number\(i\.paid_card\) \|\| 0\)/, 'grossVisa must include mixed-payment paid_card');
   assert.doesNotMatch(src, /encodeURI\(csv\)/, 'Broken encodeURI data: URI CSV export must be replaced');
-  assert.match(src, /downloadCsvFile/, 'ReportsView must use downloadCsvFile');
+  assert.match(src, /downloadXlsxRows/, 'ReportsView must use the real .xlsx export helper');
   assert.doesNotMatch(src, /\+\{netProfit\.toFixed\(2\)\}/, 'Must not hardcode + before negative netProfit');
   assert.match(src, /isRefunding/, 'Full invoice refund button must guard against double-submit');
 });

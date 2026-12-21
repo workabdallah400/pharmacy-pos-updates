@@ -17,6 +17,9 @@ import { hashPassword, verifyPassword, validatePasswordPolicy } from '../utils/p
 import { containsArabic, isValidPhoneValue } from '../utils/inputGuards.js';
 import { getElectronBridge } from '../utils/electronBridge.js';
 import { computeRecoveryCodeHash } from '../utils/licenseToken.js';
+import { verifyPasswordResetToken } from '../utils/passwordResetToken.js';
+import { LICENSE_PUBLIC_KEYS } from '../utils/licensePublicKey.js';
+import { sha256Hex } from '../utils/sha256.js';
 
 // IndexedDB helper for browser & mobile offline database persistence
 const IDB_NAME = 'PharmacyPOS_DB';
@@ -355,7 +358,7 @@ class SQLiteService {
       'price_box', 'price_strip', 'strips_per_box', 'stock_boxes', 'stock_strips',
       'shelf', 'category', 'reorder_level', 'preferred_supplier', 'unit_type',
       'units_per_strip', 'price_unit', 'stock_units', 'expiry', 'source_code',
-      'source_slug', 'description', 'uses'
+      'source_slug', 'description', 'uses', 'manufacturer'
     ];
   }
 
@@ -373,7 +376,8 @@ class SQLiteService {
       item.supplier || null, item.unitType || 'tablets', units,
       Number(item.priceUnit) || 0, 0, null,
       item.sourceCode ? String(item.sourceCode) : String(item.id),
-      item.sourceSlug || null, item.description || item.category || null, item.uses || null
+      item.sourceSlug || null, item.description || item.category || null, item.uses || null,
+      item.supplier || null
     ];
   }
 
@@ -742,7 +746,7 @@ class SQLiteService {
         items_json TEXT
       );
 
-      -- 2. Audit Trail Log
+      -- 2. Audit Trail Log (append-only, hash-chained)
       CREATE TABLE IF NOT EXISTS audit_logs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         user_name TEXT,
@@ -750,10 +754,31 @@ class SQLiteService {
         entity TEXT,
         entity_id TEXT,
         details TEXT,
-        date_time TEXT
+        date_time TEXT,
+        role TEXT,
+        shift_id TEXT,
+        prev_hash TEXT,
+        hash TEXT
       );
 
-      -- 3. Stock Take / Inventory Audits
+      -- 3. Supplier account ledger: payments, discounts and manual adjustments
+      -- (purchases themselves are read from the purchases table so historical
+      -- invoices appear in the statement without any backfill step).
+      CREATE TABLE IF NOT EXISTS supplier_ledger (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        supplier_id INTEGER,
+        supplier_name TEXT,
+        date_time TEXT,
+        type TEXT,
+        ref_no TEXT,
+        description TEXT,
+        debit REAL DEFAULT 0,
+        credit REAL DEFAULT 0,
+        balance REAL DEFAULT 0,
+        method TEXT
+      );
+
+      -- 4. Stock Take / Inventory Audits
       CREATE TABLE IF NOT EXISTS stock_takes (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         title TEXT,
@@ -764,6 +789,15 @@ class SQLiteService {
         net_difference_value REAL DEFAULT 0,
         auditor_name TEXT,
         notes TEXT
+      );
+
+      -- 5. One-time password recovery tokens already consumed on this machine.
+      -- The signed token itself is generated outside the app (Licence Studio /
+      -- password-reset-tool) and verified offline with the shipped public key.
+      CREATE TABLE IF NOT EXISTS password_reset_uses (
+        jti TEXT PRIMARY KEY,
+        username TEXT,
+        used_at TEXT
       );
     `);
 
@@ -792,6 +826,9 @@ class SQLiteService {
       ['idx_audit_logs_date', 'CREATE INDEX IF NOT EXISTS idx_audit_logs_date ON audit_logs(date_time)'],
       ['idx_stock_takes_date', 'CREATE INDEX IF NOT EXISTS idx_stock_takes_date ON stock_takes(created_at)'],
       ['idx_supplier_returns_shift', 'CREATE INDEX IF NOT EXISTS idx_supplier_returns_shift ON supplier_returns(shift_id)'],
+      ['idx_supplier_ledger_name', 'CREATE INDEX IF NOT EXISTS idx_supplier_ledger_name ON supplier_ledger(supplier_name)'],
+      ['idx_supplier_ledger_date', 'CREATE INDEX IF NOT EXISTS idx_supplier_ledger_date ON supplier_ledger(date_time)'],
+      ['idx_med_manufacturer', 'CREATE INDEX IF NOT EXISTS idx_med_manufacturer ON medicines(manufacturer)'],
       ['idx_med_expiry', 'CREATE INDEX IF NOT EXISTS idx_med_expiry ON medicines(expiry)']
     ];
     let existingIndexes = new Set();
@@ -870,6 +907,54 @@ class SQLiteService {
     try { this.db.run("ALTER TABLE invoice_items ADD COLUMN batch_no TEXT;"); } catch (e) {}
     try { this.db.run("ALTER TABLE invoice_items ADD COLUMN expiry TEXT;"); } catch (e) {}
 
+    // Migration: manufacturer / company of the product (used by the
+    // "items by manufacturer" and companies guide reports).
+    try { this.db.run("ALTER TABLE medicines ADD COLUMN manufacturer TEXT;"); } catch (e) {}
+    // Migration: per-user maximum discount percentage (0 = unlimited).
+    try { this.db.run('ALTER TABLE app_users ADD COLUMN max_discount_pct REAL DEFAULT 0;'); } catch (e) {}
+
+    // Migration: the audit trail records WHO (role), WHICH SHIFT, and a hash
+    // chain so an entry can never be silently edited or removed.
+    try { this.db.run('ALTER TABLE audit_logs ADD COLUMN role TEXT;'); } catch (e) {}
+    try { this.db.run('ALTER TABLE audit_logs ADD COLUMN shift_id TEXT;'); } catch (e) {}
+    try { this.db.run('ALTER TABLE audit_logs ADD COLUMN prev_hash TEXT;'); } catch (e) {}
+    try { this.db.run('ALTER TABLE audit_logs ADD COLUMN hash TEXT;'); } catch (e) {}
+    try { this.db.run('CREATE INDEX IF NOT EXISTS idx_audit_user ON audit_logs(user_name);'); } catch (e) {}
+    try { this.db.run('CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_logs(action);'); } catch (e) {}
+
+    // Append-only enforcement: the database itself refuses to update or delete
+    // an audit entry, so no screen (or future bug) can rewrite history.
+    try {
+      this.db.run(`
+        CREATE TRIGGER IF NOT EXISTS trg_audit_logs_no_update
+        BEFORE UPDATE ON audit_logs
+        BEGIN
+          SELECT RAISE(ABORT, 'audit_logs is append-only: entries cannot be modified');
+        END;
+      `);
+    } catch (e) {}
+    try {
+      this.db.run(`
+        CREATE TRIGGER IF NOT EXISTS trg_audit_logs_no_delete
+        BEFORE DELETE ON audit_logs
+        BEGIN
+          SELECT RAISE(ABORT, 'audit_logs is append-only: entries cannot be deleted');
+        END;
+      `);
+    } catch (e) {}
+
+    // Backfill the manufacturer from the distributor/company recorded by the
+    // baked catalogue the first time this version runs.
+    try {
+      this.db.run(`
+        UPDATE medicines
+        SET manufacturer = preferred_supplier
+        WHERE (manufacturer IS NULL OR TRIM(manufacturer) = '')
+          AND preferred_supplier IS NOT NULL
+          AND TRIM(preferred_supplier) <> ''
+      `);
+    } catch (e) {}
+
     // Migration: freeze the real net cost per box (after supplier discount AND
     // bonus) on each purchase line. batch quantity/bonus are mutated by FEFO,
     // so deriving the cost from them after the first sale drifts upward.
@@ -900,10 +985,197 @@ class SQLiteService {
       `);
     } catch (e) {}
 
+    this._initSettingsTable();
+
+    // Migration: opening stock (رصيد افتتاحي) becomes a real batch in
+    // purchase_items so it shows on the expiry screen and is consumed first by
+    // FEFO. Idempotent: only the part of the shelf stock not already covered
+    // by a purchase batch is materialised, and it runs once per database.
+    this._migrateOpeningStockToBatches();
+
+    // Migration: wipe the old placeholder pharmacy identity (fake address,
+    // phone and tax number that used to be pre-filled and printed on receipts)
+    // so the owner is asked to enter real data before the first sale.
+    this._migrateClearPlaceholderIdentity();
+    // Migration: remove the six fake suppliers that older versions auto-seeded.
+    this._migrateRemovePlaceholderSuppliers();
+
     // Migration safe check for setup_completed and legacy admin
     this._runUserMigration();
     this._runMedicineDosageUnitMigration();
     this._initSettingsTable();
+  }
+
+  /**
+   * Creates an OPENING-* batch for any medicine whose shelf stock is not
+   * backed by purchase batches. Safe to call repeatedly: it only inserts the
+   * uncovered remainder and records completion in app_meta.
+   */
+  _migrateOpeningStockToBatches() {
+    try {
+      const done = this.db.exec("SELECT value FROM app_meta WHERE key = 'opening_stock_batches_v1' LIMIT 1");
+      if (done && done.length && done[0].values && done[0].values.length) return;
+    } catch (e) {}
+    try {
+      const meds = this._formatRows(this.db.exec(`
+        SELECT id, trade_name, trade_name_ar, expiry, price_box, preferred_supplier,
+               strips_per_box, units_per_strip, stock_boxes, stock_strips, stock_units
+        FROM medicines
+        WHERE (COALESCE(stock_boxes, 0) + COALESCE(stock_strips, 0) + COALESCE(stock_units, 0)) > 0
+      `)) || [];
+      if (meds.length > 0) {
+        const batchRows = this._formatRows(this.db.exec(`
+          SELECT medicine_id,
+                 SUM(COALESCE(quantity, 0) + COALESCE(bonus, 0)) AS boxes,
+                 SUM(COALESCE(remainder_units, 0)) AS rem_units
+          FROM purchase_items
+          WHERE COALESCE(quantity, 0) > 0 OR COALESCE(bonus, 0) > 0 OR COALESCE(remainder_units, 0) > 0
+          GROUP BY medicine_id
+        `)) || [];
+        const covered = new Map();
+        for (const r of batchRows) covered.set(Number(r.medicine_id), r);
+
+        const insert = this.db.prepare(`
+          INSERT INTO purchase_items (
+            purchase_id, medicine_id, trade_name, trade_name_ar,
+            quantity, bonus, remainder_units, price_box, discount_pct, net_box_price,
+            total_net, batch_no, expiry, unit_net_cost
+          ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, 0, ?, ?, 'رصيد افتتاحي', ?, ?)
+        `);
+        let created = 0;
+        for (const m of meds) {
+          const spb = Math.max(1, parseInt(m.strips_per_box, 10) || 1);
+          const ups = Math.max(1, parseInt(m.units_per_strip, 10) || 1);
+          const unitPerBox = spb * ups;
+          const shelfUnits =
+            (Number(m.stock_boxes) || 0) * unitPerBox +
+            (Number(m.stock_strips) || 0) * ups +
+            (Number(m.stock_units) || 0);
+          const cov = covered.get(Number(m.id));
+          const covUnits = cov
+            ? (Number(cov.boxes) || 0) * unitPerBox + (Number(cov.rem_units) || 0)
+            : 0;
+          const missing = shelfUnits - covUnits;
+          if (missing <= 0) continue;
+          const boxes = Math.floor(missing / unitPerBox);
+          const rest = missing % unitPerBox;
+          const strips = Math.floor(rest / ups);
+          const units = rest % ups;
+          const remainder = strips * ups + units;
+          const priceBox = Number(m.price_box) || 0;
+          const netBox = Math.round(priceBox * 0.75 * 100) / 100;
+          const totalNet = Math.round((boxes + remainder / unitPerBox) * netBox * 100) / 100;
+          insert.run([
+            `OPENING-${m.id}`,
+            Number(m.id),
+            m.trade_name || '',
+            m.trade_name_ar || '',
+            boxes,
+            remainder,
+            priceBox,
+            netBox,
+            totalNet,
+            String(m.expiry || '').trim(),
+            netBox
+          ]);
+          created += 1;
+        }
+        insert.free();
+        if (created > 0) {
+          try {
+            this._recordAuditLogInternal(
+              '',
+              'OPENING_BATCH_MIGRATION',
+              'purchase_items',
+              null,
+              `إنشاء ${created} تشغيلة رصيد افتتاحي لتغطية المخزون القائم في شاشة الصلاحية وFEFO`
+            );
+          } catch (e) {}
+        }
+      }
+      this.db.run("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('opening_stock_batches_v1', '1')");
+    } catch (e) {
+      console.warn('Opening stock batch migration skipped:', e && e.message);
+    }
+  }
+
+  /**
+   * Clears identity fields that still hold the old placeholder values shipped
+   * in DEFAULT_SETTINGS (a fictional pharmacy name/address/tax number).
+   * Real user-entered values are never touched.
+   */
+  _migrateClearPlaceholderIdentity() {
+    try {
+      const res = this.db.exec("SELECT value FROM app_settings WHERE key = 'general_settings' LIMIT 1");
+      if (!res || !res.length || !res[0].values || !res[0].values.length) return;
+      const stored = JSON.parse(res[0].values[0][0] || '{}');
+      if (!stored || typeof stored !== 'object') return;
+      const PLACEHOLDER = {
+        pharmacyName: 'صيدليتي',
+        pharmacyBranch: 'الفرع الرئيسي - مدينة نصر',
+        address: 'شارع مصطفى النحاس - تقاطع مكرم عبيد - القاهرة',
+        phone: '0226710099',
+        hotline: '19011',
+        taxNumber: 'TR-782-901-443',
+        commercialRegister: 'CR-104928'
+      };
+      const looksPlaceholder =
+        stored.taxNumber === PLACEHOLDER.taxNumber ||
+        stored.commercialRegister === PLACEHOLDER.commercialRegister ||
+        String(stored.address || '').includes('مصطفى النحاس') ||
+        (stored.phone === PLACEHOLDER.phone && stored.hotline === PLACEHOLDER.hotline);
+      if (!looksPlaceholder) return;
+
+      const cleaned = { ...stored };
+      for (const key of Object.keys(PLACEHOLDER)) {
+        if (!cleaned[key] || cleaned[key] === PLACEHOLDER[key]) cleaned[key] = '';
+      }
+      this.db.run(
+        "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('general_settings', ?)",
+        [JSON.stringify(cleaned)]
+      );
+      this.db.run("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('placeholder_identity_cleared_v1', '1')");
+    } catch (e) {
+      console.warn('Placeholder identity cleanup skipped:', e && e.message);
+    }
+  }
+
+  /**
+   * Deletes the six fake distributors older versions seeded automatically.
+   * Only rows that still match the exact seeded name + phone, have zero
+   * balance, and are not referenced by any purchase or ledger entry go.
+   */
+  _migrateRemovePlaceholderSuppliers() {
+    try {
+      const done = this.db.exec("SELECT value FROM app_meta WHERE key = 'placeholder_suppliers_removed_v1' LIMIT 1");
+      if (done && done.length && done[0].values && done[0].values.length) return;
+      const placeholders = [
+        [1, 'ابن سينا فارما (Ibnsina)', '01001234567'],
+        [2, 'الشركة المتحدة للصيادلة (UCP)', '01007654321'],
+        [3, 'فارما أوفرسيز (Pharma Overseas)', '01112233445'],
+        [4, 'مالتي فارما (Multi Pharma)', '01223344556'],
+        [5, 'شركة الشرق الأوسط (Middle East)', '01011223344'],
+        [6, 'شركة رامكو فارما (Ramco)', '01022334455']
+      ];
+      for (const [id, name, phone] of placeholders) {
+        try {
+          const refs = this._formatRows(this.db.exec(
+            `SELECT
+               (SELECT COUNT(*) FROM purchases WHERE supplier_id = ?) AS purchases,
+               (SELECT COUNT(*) FROM supplier_ledger WHERE supplier_name = ?) AS ledger`,
+            [id, name]
+          ))?.[0];
+          if (Number(refs?.purchases) > 0 || Number(refs?.ledger) > 0) continue;
+          this.db.run(
+            'DELETE FROM suppliers WHERE id = ? AND name = ? AND phone = ? AND COALESCE(balance, 0) = 0',
+            [id, name, phone]
+          );
+        } catch (e) {}
+      }
+      this.db.run("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('placeholder_suppliers_removed_v1', '1')");
+    } catch (e) {
+      console.warn('Placeholder suppliers cleanup skipped:', e && e.message);
+    }
   }
 
   _initSettingsTable() {
@@ -952,6 +1224,14 @@ class SQLiteService {
       if (typeof localStorage !== 'undefined') {
         localStorage.setItem('PHARMACY_SETTINGS', json);
       }
+      this._recordAuditLogInternal(
+        '',
+        'SETTINGS_UPDATE',
+        'app_settings',
+        'general_settings',
+        'تحديث إعدادات البرنامج (بيانات الصيدلية/الطباعة/الفاتورة)',
+        { actor: this._currentUser }
+      );
       return { success: true };
     } catch (e) {
       console.error('Error saving settings to SQLite:', e);
@@ -1266,7 +1546,7 @@ class SQLiteService {
     }
   }
 
-  async createOwner({ full_name, username, password }) {
+  async createOwner({ full_name, username, password, pharmacy = null }) {
     await this.init();
     const safeUser = String(username || '').trim();
     const safeName = String(full_name || '').trim();
@@ -1319,6 +1599,26 @@ class SQLiteService {
       const loggedUser = { ...safeUserObj, permissions: ownerPerms };
       this.setCurrentUser(loggedUser);
 
+      // Pharmacy identity captured on the first-run screen is saved together
+      // with the owner account so receipts never print placeholder data.
+      if (pharmacy && typeof pharmacy === 'object') {
+        try {
+          const currentSettings = await this.getSettings();
+          await this.saveSettings({
+            ...currentSettings,
+            pharmacyName: String(pharmacy.pharmacyName || '').trim(),
+            pharmacyBranch: String(pharmacy.pharmacyBranch || '').trim(),
+            address: String(pharmacy.address || '').trim(),
+            phone: String(pharmacy.phone || '').trim(),
+            hotline: String(pharmacy.hotline || '').trim(),
+            taxNumber: String(pharmacy.taxNumber || '').trim(),
+            commercialRegister: String(pharmacy.commercialRegister || '').trim()
+          });
+        } catch (e) {
+          console.warn('Could not save pharmacy identity:', e && e.message);
+        }
+      }
+
       return { success: true, user: loggedUser };
     } catch (err) {
       this.db.run('ROLLBACK;');
@@ -1342,6 +1642,8 @@ class SQLiteService {
     `);
     const rows = this._formatRows(res);
     if (!rows || rows.length === 0) {
+      this._recordAuditLogInternal(safeUser, 'LOGIN_FAILED', 'app_users', safeUser, 'محاولة دخول باسم مستخدم غير موجود', { role: '' });
+      this.saveToDisk();
       // Unified error message preventing user enumeration
       return { success: false, error: 'اسم المستخدم أو كلمة المرور غير صحيحة.' };
     }
@@ -1350,6 +1652,7 @@ class SQLiteService {
 
     // Check account status
     if (user.is_active === 0) {
+      this._recordAuditLogInternal(user.username, 'LOGIN_BLOCKED', 'app_users', user.username, 'محاولة دخول لحساب معطّل', { role: user.role });
       return { success: false, error: 'تم تعطيل هذا الحساب. يرجى مراجعة إدارة الصيدلية.' };
     }
 
@@ -1377,6 +1680,18 @@ class SQLiteService {
       this.db.run(`UPDATE app_users SET id = ${user.id} ${lockStmt} WHERE id = ${user.id}`);
       this.saveToDisk();
 
+      this._recordAuditLogInternal(
+        user.username,
+        newAttempts >= 5 ? 'LOGIN_LOCKED' : 'LOGIN_FAILED',
+        'app_users',
+        user.username,
+        newAttempts >= 5
+          ? 'كلمة مرور خاطئة 5 مرات — تم قفل الحساب 60 ثانية'
+          : `كلمة مرور خاطئة (المحاولة ${newAttempts})`,
+        { role: user.role }
+      );
+      this.saveToDisk();
+
       if (newAttempts >= 5) {
         return { success: false, error: 'تم تجاوز الحد الأقصى للمحاولات الخاطئة (5). تم قفل الحساب لمدة 60 ثانية.' };
       }
@@ -1400,6 +1715,14 @@ class SQLiteService {
     permissions = normalizePermissions(user.role, permissions);
     const loggedUser = { ...safeUser2, permissions };
     this.setCurrentUser(loggedUser);
+    this._recordAuditLogInternal(
+      loggedUser.username,
+      'LOGIN',
+      'app_users',
+      loggedUser.username,
+      `تسجيل دخول ناجح (${loggedUser.full_name || loggedUser.username} — ${loggedUser.role || ''})`,
+      { actor: loggedUser, role: loggedUser.role }
+    );
     return { success: true, user: loggedUser };
   }
 
@@ -1521,9 +1844,88 @@ class SQLiteService {
     return { success: true, username: targetUser.username };
   }
 
+  /**
+   * Resets a password with a one-time, owner-signed recovery token (RST2).
+   *
+   * The token is generated outside the app — Licence Studio › «استعادة كلمة
+   * المرور» or `scripts/password-reset-tool.mjs` — and can only be used once:
+   * its nonce (`jti`) is burned in `password_reset_uses`.
+   */
+  async resetPasswordWithResetToken({
+    token = '',
+    username = '',
+    newPassword = '',
+    machineId = ''
+  } = {}) {
+    await this.init();
+
+    let verified;
+    try {
+      verified = await verifyPasswordResetToken(token, {
+        machineId,
+        username,
+        publicKeys: LICENSE_PUBLIC_KEYS
+      });
+    } catch (e) {
+      return { success: false, error: e.message || 'كود استعادة كلمة المرور غير صالح.' };
+    }
+
+    const targetUsername = String(verified.username || '').trim();
+    const userRes = this.db.exec(
+      'SELECT * FROM app_users WHERE username = ? COLLATE NOCASE LIMIT 1',
+      [targetUsername]
+    );
+    const targetRows = this._formatRows(userRes);
+    if (!targetRows.length) {
+      return { success: false, error: 'المستخدم المذكور في الكود غير موجود على هذا الجهاز.' };
+    }
+    const targetUser = targetRows[0];
+
+    const usedRes = this.db.exec('SELECT jti FROM password_reset_uses WHERE jti = ? LIMIT 1', [verified.jti]);
+    if (this._formatRows(usedRes).length) {
+      return {
+        success: false,
+        error: 'تم استخدام هذا الكود مسبقاً. اطلب كود استعادة جديداً من المالك.'
+      };
+    }
+
+    const policy = validatePasswordPolicy(newPassword, targetUser.username);
+    if (!policy.valid) {
+      return { success: false, error: policy.error };
+    }
+
+    const hashed = await hashPassword(newPassword);
+    const stmt = this.db.prepare(
+      'UPDATE app_users SET password_hash = ?, failed_attempts = 0, locked_until = NULL, must_change_password = 0 WHERE id = ?'
+    );
+    stmt.run([hashed, targetUser.id]);
+    stmt.free();
+
+    const usedStmt = this.db.prepare(
+      'INSERT OR IGNORE INTO password_reset_uses (jti, username, used_at) VALUES (?, ?, ?)'
+    );
+    usedStmt.run([verified.jti, targetUser.username, new Date().toISOString()]);
+    usedStmt.free();
+
+    this._recordAuditLogInternal(
+      targetUser.username,
+      'PASSWORD_RESET_SIGNED_TOKEN',
+      'app_users',
+      targetUser.username,
+      `إعادة تعيين كلمة المرور عبر كود موقّع (${verified.jti}) للمستخدم [${targetUser.username}]`
+    );
+    await this.flushToDisk();
+
+    return {
+      success: true,
+      username: targetUser.username,
+      usedAt: new Date().toISOString()
+    };
+  }
+
   async getUsers() {
     await this.init();
-    const res = this.db.exec(`SELECT id, username, full_name, role, is_active, created_at, last_login, permissions, is_owner, must_change_password FROM app_users ORDER BY id ASC`);
+    const res = this.db.exec(`SELECT id, username, full_name, role, is_active, created_at, last_login, permissions, is_owner, must_change_password, max_discount_pct FROM app_users ORDER BY id ASC`);
     const rows = this._formatRows(res);
     return rows.map(u => {
       let permissions = {};
@@ -1533,7 +1935,7 @@ class SQLiteService {
     });
   }
 
-  async createUser({ username, password, full_name, role = 'cashier', permissions = {}, created_by = 'admin', actor = null }) {
+  async createUser({ username, password, full_name, role = 'cashier', permissions = {}, created_by = 'admin', actor = null, max_discount_pct = 0 }) {
     await this.init();
     const effectiveActor = actor || this._currentUser || null;
     const safeUsername = String(username).trim();
@@ -1572,8 +1974,8 @@ class SQLiteService {
     const hashed = await hashPassword(password);
 
     const stmt = this.db.prepare(`
-      INSERT INTO app_users (username, password_hash, full_name, role, is_active, created_at, created_by, permissions, is_owner, must_change_password)
-      VALUES (?, ?, ?, ?, 1, ?, ?, ?, 0, 0)
+      INSERT INTO app_users (username, password_hash, full_name, role, is_active, created_at, created_by, permissions, is_owner, must_change_password, max_discount_pct)
+      VALUES (?, ?, ?, ?, 1, ?, ?, ?, 0, 0, ?)
     `);
     stmt.run([
       safeUsername,
@@ -1582,15 +1984,17 @@ class SQLiteService {
       role,
       new Date().toISOString(),
       created_by,
-      JSON.stringify(defaultPermissions)
+      JSON.stringify(defaultPermissions),
+      Math.max(0, Math.min(100, Number(max_discount_pct) || 0))
     ]);
     stmt.free();
+    this._auditUserNames = null;
     this._recordAuditLogInternal(created_by, 'USER_CREATE', 'app_users', safeUsername, `إنشاء مستخدم جديد [${safeUsername}] بدور [${role}]`);
     this.saveToDisk();
     return { success: true, message: `تم إنشاء حساب "${safeUsername}" بنجاح.` };
   }
 
-  async updateUser({ id, full_name, role, is_active, permissions, newPassword, updated_by = 'admin', actor = null }) {
+  async updateUser({ id, full_name, role, is_active, permissions, newPassword, updated_by = 'admin', actor = null, max_discount_pct }) {
     await this.init();
     const safeId = Number(id);
     if (!Number.isInteger(safeId) || safeId <= 0) {
@@ -1643,6 +2047,10 @@ class SQLiteService {
         setParts.push('permissions = ?');
         params.push(JSON.stringify(permissions));
       }
+      if (max_discount_pct !== undefined) {
+        setParts.push('max_discount_pct = ?');
+        params.push(Math.max(0, Math.min(100, Number(max_discount_pct) || 0)));
+      }
 
       if (setParts.length > 0) {
         params.push(safeId);
@@ -1656,6 +2064,7 @@ class SQLiteService {
         stmt.free();
       }
 
+      this._auditUserNames = null;
       this._recordAuditLogInternal(updated_by, 'USER_UPDATE', 'app_users', String(safeId), `تعديل بيانات المستخدم #${safeId}`);
       this.db.run('COMMIT;');
       this.saveToDisk();
@@ -1694,6 +2103,7 @@ class SQLiteService {
     this.db.run('BEGIN TRANSACTION;');
     try {
       this.db.run(`DELETE FROM app_users WHERE id = ?`, [safeId]);
+      this._auditUserNames = null;
       this._recordAuditLogInternal(deleted_by, 'USER_DELETE', 'app_users', String(safeId), `حذف المستخدم [${targetUser.username}]`);
       this.db.run('COMMIT;');
       this.saveToDisk();
@@ -1979,6 +2389,7 @@ class SQLiteService {
     const category = med.category || '';
     const reorderLevel = parseInt(med.reorder_level, 10) || 5;
     const preferredSupplier = med.preferred_supplier || '';
+    const manufacturer = String(med.manufacturer || med.preferred_supplier || '').trim();
 
     if (isUpdate) {
       // Update
@@ -1987,14 +2398,16 @@ class SQLiteService {
           trade_name = ?, trade_name_ar = ?, generic_name = ?, barcode = ?,
           price_box = ?, price_strip = ?, strips_per_box = ?, stock_boxes = ?,
           stock_strips = ?, shelf = ?, category = ?, reorder_level = ?, preferred_supplier = ?,
-          unit_type = ?, units_per_strip = ?, price_unit = ?, stock_units = ?, expiry = ?
+          unit_type = ?, units_per_strip = ?, price_unit = ?, stock_units = ?, expiry = ?,
+          manufacturer = ?
         WHERE id = ?
       `);
       stmt.run([
         tradeName, tradeNameAr, genericName, barcode,
         priceBox, priceStrip, stripsPerBox, stockBoxes,
         stockStrips, shelf, category, reorderLevel,
-        preferredSupplier, unitType, unitsPerStrip, priceUnit, stockUnits, expiry, id
+        preferredSupplier, unitType, unitsPerStrip, priceUnit, stockUnits, expiry,
+        manufacturer, id
       ]);
       stmt.free();
 
@@ -2008,6 +2421,14 @@ class SQLiteService {
           `تغيير سعر [${med.trade_name_ar || med.trade_name}]: علبة من ${oldPriceBox} إلى ${med.price_box} ج.م`
         );
       }
+      this._recordAuditLogInternal(
+        '',
+        'MEDICINE_UPDATE',
+        'medicine',
+        String(id),
+        `تعديل بيانات الصنف [${tradeNameAr || tradeName}] — المخزون ${stockBoxes} علبة، سعر العلبة ${priceBox} ج.م`,
+        { actor: this._currentUser }
+      );
     } else {
       // Insert
       const stmt = this.db.prepare(`
@@ -2015,20 +2436,138 @@ class SQLiteService {
           id, trade_name, trade_name_ar, generic_name, barcode,
           price_box, price_strip, strips_per_box, stock_boxes, stock_strips,
           shelf, category, reorder_level, preferred_supplier,
-          unit_type, units_per_strip, price_unit, stock_units, expiry
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          unit_type, units_per_strip, price_unit, stock_units, expiry, manufacturer
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       stmt.run([
         id, tradeName, tradeNameAr, genericName, barcode,
         priceBox, priceStrip, stripsPerBox, stockBoxes,
         stockStrips, shelf, category, reorderLevel,
-        preferredSupplier, unitType, unitsPerStrip, priceUnit, stockUnits, expiry
+        preferredSupplier, unitType, unitsPerStrip, priceUnit, stockUnits, expiry, manufacturer
       ]);
       stmt.free();
+
+      this._recordAuditLogInternal(
+        '',
+        'MEDICINE_ADD',
+        'medicine',
+        String(id),
+        `إضافة صنف جديد [${tradeNameAr || tradeName}] — باركود ${barcode || 'بدون'}، سعر العلبة ${priceBox} ج.م، المخزون ${stockBoxes} علبة`,
+        { actor: this._currentUser }
+      );
     }
+
+    // Opening stock entered on the medicine form must exist as a real batch
+    // (expiry screen + FEFO + supplier returns/disposal) just like a purchase
+    // line. Only applies when no real purchase batch owns this medicine.
+    this._syncOpeningBatchForMedicine(id, {
+      trade_name: tradeName,
+      trade_name_ar: tradeNameAr,
+      price_box: priceBox,
+      strips_per_box: stripsPerBox,
+      units_per_strip: unitsPerStrip,
+      stock_boxes: stockBoxes,
+      stock_strips: stockStrips,
+      stock_units: stockUnits,
+      expiry
+    });
 
     this.saveToDisk();
     return { ...med, id };
+  }
+
+  /**
+   * Keeps the synthetic OPENING-* batch in sync with opening stock entered on
+   * the medicine form. Does nothing when the medicine has real purchase
+   * batches (those already drive FEFO/expiry) or when there is no stock.
+   */
+  _syncOpeningBatchForMedicine(medicineId, med) {
+    try {
+      const id = Number(medicineId);
+      if (!id || !med) return;
+      const spb = Math.max(1, parseInt(med.strips_per_box, 10) || 1);
+      const ups = Math.max(1, parseInt(med.units_per_strip, 10) || 1);
+      const unitPerBox = spb * ups;
+      const boxes = Math.max(0, parseInt(med.stock_boxes, 10) || 0);
+      const strips = Math.max(0, parseInt(med.stock_strips, 10) || 0);
+      const units = Math.max(0, parseInt(med.stock_units, 10) || 0);
+      const totalUnits = boxes * unitPerBox + strips * ups + units;
+
+      const realBatchCount = this._formatRows(this.db.exec(`
+        SELECT COUNT(*) AS c FROM purchase_items
+        WHERE medicine_id = ${id}
+          AND COALESCE(purchase_id, '') NOT LIKE 'OPENING-%'
+          AND (COALESCE(quantity, 0) > 0 OR COALESCE(bonus, 0) > 0 OR COALESCE(remainder_units, 0) > 0)
+      `));
+      if (Number(realBatchCount?.[0]?.c) > 0) return;
+
+      const existing = (this._formatRows(this.db.exec(`
+        SELECT id FROM purchase_items
+        WHERE medicine_id = ${id} AND COALESCE(purchase_id, '') LIKE 'OPENING-%'
+        ORDER BY id DESC LIMIT 1
+      `)) || [])[0];
+
+      if (totalUnits <= 0) {
+        if (existing) {
+          this.db.run(
+            'UPDATE purchase_items SET quantity = 0, bonus = 0, remainder_units = 0 WHERE id = ?',
+            [existing.id]
+          );
+        }
+        return;
+      }
+
+      const remainder = strips * ups + units;
+      const priceBox = Number(med.price_box) || 0;
+      const netBox = Math.round(priceBox * 0.75 * 100) / 100;
+      const totalNet = Math.round((boxes + remainder / unitPerBox) * netBox * 100) / 100;
+      const expiry = String(med.expiry || '').trim();
+
+      if (existing) {
+        this.db.run(
+          `UPDATE purchase_items SET
+             trade_name = ?, trade_name_ar = ?, quantity = ?, bonus = 0,
+             remainder_units = ?, price_box = ?, net_box_price = ?, total_net = ?,
+             expiry = ?, unit_net_cost = ?, batch_no = 'رصيد افتتاحي'
+           WHERE id = ?`,
+          [
+            med.trade_name || '',
+            med.trade_name_ar || '',
+            boxes,
+            remainder,
+            priceBox,
+            netBox,
+            totalNet,
+            expiry,
+            netBox,
+            existing.id
+          ]
+        );
+      } else {
+        this.db.run(
+          `INSERT INTO purchase_items (
+             purchase_id, medicine_id, trade_name, trade_name_ar,
+             quantity, bonus, remainder_units, price_box, discount_pct, net_box_price,
+             total_net, batch_no, expiry, unit_net_cost
+           ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, 0, ?, ?, 'رصيد افتتاحي', ?, ?)`,
+          [
+            `OPENING-${id}`,
+            id,
+            med.trade_name || '',
+            med.trade_name_ar || '',
+            boxes,
+            remainder,
+            priceBox,
+            netBox,
+            totalNet,
+            expiry,
+            netBox
+          ]
+        );
+      }
+    } catch (e) {
+      console.warn('Opening batch sync skipped:', e && e.message);
+    }
   }
 
   async deleteMedicine(id) {
@@ -2055,6 +2594,14 @@ class SQLiteService {
       try { this.db.run('DELETE FROM medicines_fts;'); } catch (e) {}
       this.db.run('VACUUM;');
       this.saveToDisk();
+      this._recordAuditLogInternal(
+        '',
+        'CLEAR_ALL_MEDICINES',
+        'medicines',
+        null,
+        'حذف كل الأصناف من المخزن نهائياً',
+        { actor }
+      );
       console.log('🗑️ All medicines cleared from SQLite database.');
       return true;
     } catch (err) {
@@ -2111,6 +2658,14 @@ class SQLiteService {
       stmt.free();
       this.db.run('COMMIT;');
       this.saveToDisk();
+      this._recordAuditLogInternal(
+        '',
+        'IMPORT_MEDICINES',
+        'medicines',
+        null,
+        `استيراد قائمة أصناف: ${count} صنف`,
+        { actor: this._currentUser }
+      );
       return count;
     } catch (err) {
       this.db.run('ROLLBACK;');
@@ -2266,6 +2821,18 @@ class SQLiteService {
       if (!canDiscount) {
         throw new Error('عذراً، لا تملك صلاحية منح خصم على الفاتورة (canDiscount).');
       }
+
+      // Per-user discount ceiling (set by the owner in Users Management).
+      // Admins are never capped; every other user is capped to their own %.
+      const maxPct = Number(actor.max_discount_pct) || 0;
+      if (actor.role !== 'admin' && maxPct > 0 && computedSubtotal > 0) {
+        const usedPct = (safeDiscount / computedSubtotal) * 100;
+        if (usedPct > maxPct + 0.001) {
+          throw new Error(
+            `نسبة الخصم المطلوبة (${usedPct.toFixed(2)}%) تتجاوز الحد المسموح لحسابك (${maxPct}%).`
+          );
+        }
+      }
     }
 
     const computedTotalRetail = round2(computedSubtotal - safeDiscount);
@@ -2297,7 +2864,11 @@ class SQLiteService {
     const totalCost = computedTotalCost;
     const totalProfit = computedTotalProfit;
     const discount = safeDiscount;
-    const cashierName = invoiceData.cashier_name || 'الكاشير';
+    const cashierName = invoiceData.cashier_name
+      || currentShift?.cashier_name
+      || this._currentUser?.full_name
+      || this._currentUser?.username
+      || 'الكاشير';
 
     for (const [label, val] of [
       ['paid_cash', invoiceData.paid_cash],
@@ -2553,6 +3124,18 @@ class SQLiteService {
           `منح خصم بقيمة ${discount} ج.م على الفاتورة #${invoiceId} (الإجمالي قبل الخصم: ${(totalRetail + discount).toFixed(2)} ج.م)`
         );
       }
+
+      this._recordAuditLogInternal(
+        '',
+        'SALE',
+        'invoice',
+        invoiceId,
+        `فاتورة بيع #${invoiceId} — ${items.length} صنف بإجمالي ${Number(totalRetail).toFixed(2)} ج.م (${paymentMethod})`
+          + (Number(discount) > 0 ? ` بعد خصم ${Number(discount).toFixed(2)} ج.م` : '')
+          + (customerName ? ` — العميل: ${customerName}` : '')
+          + ` — الكاشير: ${cashierName}`,
+        { shiftId, actor: this._currentUser }
+      );
 
       this.db.run('COMMIT;');
       this._enqueueSync('invoice', invoiceId, 'CREATE', {
@@ -2912,7 +3495,11 @@ class SQLiteService {
         i.id              AS invoice_number,
         i.total_retail    AS total,
         i.total_retail    AS net_total,
-        i.date_time       AS created_at
+        i.date_time       AS created_at,
+        -- Remaining balance recorded on THIS invoice in the customer ledger
+        -- (used by the invoice preview to show آجلة/جزئية/مسددة correctly).
+        (SELECT COALESCE(SUM(l.debit), 0) - COALESCE(SUM(l.credit), 0)
+           FROM customer_ledger l WHERE l.ref_no = i.id) AS ledger_remaining
       FROM invoices i
       ORDER BY i.date_time DESC
       LIMIT ${Number(limit) || 100}
@@ -3041,6 +3628,14 @@ class SQLiteService {
       );
       this.saveToDisk();
       this._enqueueSync('customer', id, 'UPSERT', { id, name, phone, address, credit_limit, balance, notes });
+      this._recordAuditLogInternal(
+        '',
+        'CUSTOMER_UPDATE',
+        'customers',
+        String(id),
+        `تعديل بيانات العميل [${name}] — هاتف ${phone || 'بدون'}، سقف الائتمان ${credit_limit.toFixed(2)} ج.م، الرصيد ${balance.toFixed(2)} ج.م`,
+        { actor }
+      );
       return { ...customer, id, name, phone, address, credit_limit, balance, notes };
     }
 
@@ -3061,6 +3656,14 @@ class SQLiteService {
     ]);
     this.saveToDisk();
     this._enqueueSync('customer', id, 'UPSERT', { id, name, phone, address, credit_limit, balance, notes });
+    this._recordAuditLogInternal(
+      '',
+      'CUSTOMER_ADD',
+      'customers',
+      String(id),
+      `إضافة عميل جديد [${name}] — هاتف ${phone || 'بدون'}، سقف الائتمان ${credit_limit.toFixed(2)} ج.م`,
+      { actor }
+    );
     return { ...customer, id, name, phone, address, credit_limit, balance, notes };
   }
 
@@ -3311,7 +3914,9 @@ class SQLiteService {
         inv.paid_cash,
         inv.paid_credit,
         inv.paid_card,
-        inv.total_retail as invoice_total
+        inv.total_retail as invoice_total,
+        inv.total_cost as invoice_cost,
+        inv.total_profit as invoice_profit
       FROM sale_refunds sr
       LEFT JOIN invoices inv ON sr.invoice_id = inv.id
       ORDER BY sr.date_time DESC
@@ -3706,30 +4311,226 @@ class SQLiteService {
     }
   }
 
-  // Record Audit Trail
-  _recordAuditLogInternal(userName, action, entity, entityId, details) {
+  // Record Audit Trail (append-only, hash-chained)
+  //
+  // Every row stores who did it (username + role), what, when, the shift, and a
+  // SHA-256 chain over the previous row. The DB triggers forbid UPDATE/DELETE,
+  // so history cannot be rewritten from any screen.
+  _loadAuditUserNames() {
+    const map = new Map();
     try {
+      const res = this.db.exec('SELECT username, full_name, role FROM app_users');
+      if (res && res.length) {
+        for (const row of res[0].values) {
+          const uname = String(row[0] || '').trim();
+          if (!uname) continue;
+          const role = String(row[2] || '').trim();
+          map.set(uname.toLowerCase(), { username: uname, role });
+          const full = String(row[1] || '').trim();
+          if (full) map.set(`name:${full.toLowerCase()}`, { username: uname, role });
+        }
+      }
+    } catch (e) {}
+    return map;
+  }
+
+  _recordAuditLogInternal(userName, action, entity, entityId, details, options = {}) {
+    try {
+      const actor = options.actor || (options.role ? null : this._currentUser) || null;
+      let name = String(
+        userName || actor?.username || actor?.full_name || 'غير معروف'
+      ).trim();
+      let role = String(options.role || actor?.role || '').trim();
+
+      // One canonical identity per person: callers sometimes hand over the
+      // display name ("عبدالله المدير") and sometimes the login name
+      // ("admin"). Store the username so the log, its filters and the user
+      // counter never treat one person as two.
+      try {
+        const lookup = () => {
+          if (!this._auditUserNames) this._auditUserNames = this._loadAuditUserNames();
+          return this._auditUserNames;
+        };
+        let found = lookup().get(name.toLowerCase()) || lookup().get(`name:${name.toLowerCase()}`);
+        if (!found) {
+          // First call can happen before the owner account exists (activation,
+          // reception setup). Reload once so a later rename or new account is
+          // never split into two rows in the log.
+          this._auditUserNames = this._loadAuditUserNames();
+          found = this._auditUserNames.get(name.toLowerCase()) || this._auditUserNames.get(`name:${name.toLowerCase()}`);
+        }
+        if (found) {
+          name = found.username;
+          if (!role) role = found.role;
+        }
+      } catch (e) {}
+      const shiftId = String(
+        options.shiftId !== undefined && options.shiftId !== null ? options.shiftId : ''
+      ).trim();
+      const at = options.at || new Date().toISOString();
+
+      let prevHash = '';
+      try {
+        const prev = this.db.exec('SELECT hash FROM audit_logs ORDER BY id DESC LIMIT 1');
+        if (prev && prev.length && prev[0].values.length) {
+          prevHash = String(prev[0].values[0][0] || '');
+        }
+      } catch (e) {}
+
+      const hash = sha256Hex([
+        prevHash,
+        name,
+        role,
+        String(action || ''),
+        String(entity || ''),
+        String(entityId == null ? '' : entityId),
+        String(details || ''),
+        at
+      ].join('|'));
+
       const stmt = this.db.prepare(`
-        INSERT INTO audit_logs (user_name, action, entity, entity_id, details, date_time)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO audit_logs
+          (user_name, action, entity, entity_id, details, date_time, role, shift_id, prev_hash, hash)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
-      stmt.run([userName, action, entity, entityId, details, new Date().toISOString()]);
+      stmt.run([
+        name,
+        String(action || 'UNKNOWN'),
+        entity || null,
+        entityId == null ? null : String(entityId),
+        details || '',
+        at,
+        role || null,
+        shiftId || null,
+        prevHash || null,
+        hash
+      ]);
       stmt.free();
+      return hash;
     } catch (e) {
       console.warn('Audit log write error:', e);
+      return '';
     }
   }
 
   async recordAudit(action, entity, entityId, details, userName = '') {
     await this.init();
-    this._recordAuditLogInternal(userName || 'المستخدم', action, entity, entityId, details);
-    this.saveToDisk();
+    const hash = this._recordAuditLogInternal(userName, action, entity, entityId, details);
+    await this.flushToDisk();
+    return hash;
   }
 
-  async getAuditLogs(limit = 100) {
+  /**
+   * Reads the audit trail with filters and pagination.
+   *
+   * Backwards compatible: `getAuditLogs(100)` still returns the latest 100 rows.
+   * `getAuditLogs({ ... })` returns `{ rows, total, limit, offset }`.
+   */
+  async getAuditLogs(limitOrOptions = 100) {
     await this.init();
-    const res = this.db.exec(`SELECT * FROM audit_logs ORDER BY id DESC LIMIT ${Number(limit) || 100}`);
-    return this._formatRows(res);
+    const options = typeof limitOrOptions === 'object' && limitOrOptions !== null
+      ? limitOrOptions
+      : { limit: limitOrOptions };
+
+    const limit = Math.max(1, Math.min(5000, Number(options.limit) || 100));
+    const offset = Math.max(0, Number(options.offset) || 0);
+    const clauses = [];
+    const params = [];
+
+    const user = String(options.user || '').trim();
+    if (user) { clauses.push('user_name = ?'); params.push(user); }
+
+    const action = String(options.action || '').trim();
+    if (action) { clauses.push('action = ?'); params.push(action); }
+
+    const entity = String(options.entity || '').trim();
+    if (entity) { clauses.push('entity = ?'); params.push(entity); }
+
+    const from = String(options.from || '').trim();
+    if (from) { clauses.push('date_time >= ?'); params.push(from); }
+
+    const to = String(options.to || '').trim();
+    if (to) { clauses.push('date_time <= ?'); params.push(to); }
+
+    const search = String(options.search || '').trim();
+    if (search) {
+      clauses.push('(details LIKE ? OR action LIKE ? OR entity LIKE ? OR entity_id LIKE ? OR user_name LIKE ?)');
+      const like = `%${search}%`;
+      params.push(like, like, like, like, like);
+    }
+
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+
+    const rowsRes = this.db.exec(
+      `SELECT * FROM audit_logs ${where} ORDER BY id DESC LIMIT ${limit} OFFSET ${offset}`,
+      params
+    );
+    const rows = this._formatRows(rowsRes);
+
+    let total = rows.length;
+    try {
+      const countRes = this.db.exec(`SELECT COUNT(*) FROM audit_logs ${where}`, params);
+      total = Number(countRes?.[0]?.values?.[0]?.[0] || rows.length);
+    } catch (e) {}
+
+    if (typeof limitOrOptions === 'number') return rows;
+    return { rows, total, limit, offset };
+  }
+
+  /** Distinct users + actions for the filter dropdowns, with counts. */
+  async getAuditLogFacets() {
+    await this.init();
+    const users = this._formatRows(
+      this.db.exec(`SELECT user_name AS name, COUNT(*) AS count FROM audit_logs GROUP BY user_name ORDER BY count DESC`)
+    );
+    const actions = this._formatRows(
+      this.db.exec(`SELECT action AS name, COUNT(*) AS count FROM audit_logs GROUP BY action ORDER BY count DESC`)
+    );
+    const totals = this._formatRows(
+      this.db.exec(`
+        SELECT
+          COUNT(*) AS total,
+          SUM(CASE WHEN date_time >= ? THEN 1 ELSE 0 END) AS today,
+          COUNT(DISTINCT user_name) AS users,
+          MIN(date_time) AS first_at,
+          MAX(date_time) AS last_at
+        FROM audit_logs
+      `, [new Date().toISOString().slice(0, 10)])
+    )[0] || {};
+    return { users, actions, totals };
+  }
+
+  /**
+   * Recomputes the whole SHA-256 chain.
+   * Returns `{ ok, checked, firstBrokenId }`; a broken link means the database
+   * file was modified outside the app.
+   */
+  async verifyAuditLogChain() {
+    await this.init();
+    const rows = this._formatRows(
+      this.db.exec('SELECT * FROM audit_logs ORDER BY id ASC')
+    );
+
+    let prevHash = '';
+    for (const row of rows) {
+      const expected = sha256Hex([
+        prevHash,
+        String(row.user_name || ''),
+        String(row.role || ''),
+        String(row.action || ''),
+        String(row.entity || ''),
+        String(row.entity_id == null ? '' : row.entity_id),
+        String(row.details || ''),
+        String(row.date_time || '')
+      ].join('|'));
+
+      const storedPrev = String(row.prev_hash || '');
+      if ((row.hash && storedPrev !== prevHash) || (row.hash && row.hash !== expected)) {
+        return { ok: false, checked: rows.length, firstBrokenId: row.id, entries: rows.length };
+      }
+      prevHash = String(row.hash || '');
+    }
+    return { ok: true, checked: rows.length, firstBrokenId: null, entries: rows.length };
   }
 
   // Stock Take / Physical Inventory Audits
@@ -3873,8 +4674,46 @@ class SQLiteService {
     return rows[0] || null;
   }
 
-  async getShiftsHistory(limit = 30) {
+  /**
+   * Cash that left the drawer as customer refunds during one shift.
+   *
+   * A refund is paid from the shift that is open when the customer is served,
+   * so `sale_refunds.shift_id` is authoritative — even when the original
+   * invoice belongs to an older shift. Mixed payments only give back the cash
+   * part, exactly like the sales report splits them.
+   */
+  async getShiftCashRefunds(shiftId) {
     await this.init();
+    if (!shiftId) return 0;
+    const rows = this._formatRows(this.db.exec(
+      `SELECT sr.refund_amount,
+              inv.payment_method,
+              inv.paid_cash,
+              inv.paid_credit,
+              inv.paid_card
+       FROM sale_refunds sr
+       LEFT JOIN invoices inv ON inv.id = sr.invoice_id
+       WHERE sr.shift_id = ?`,
+      [String(shiftId)]
+    ));
+    const total = rows.reduce((sum, r) => {
+      const amount = Number(r.refund_amount) || 0;
+      const method = String(r.payment_method || 'كاش');
+      if (method === 'كاش') return sum + amount;
+      if (method === 'مختلط') {
+        const cashPart = Math.max(0, Number(r.paid_cash) || 0);
+        const creditPart = Math.max(0, Number(r.paid_credit) || 0);
+        const cardPart = Math.max(0, Number(r.paid_card) || 0);
+        const denom = cashPart + creditPart + cardPart;
+        if (denom <= 0) return sum + amount;
+        return sum + amount * (cashPart / denom);
+      }
+      return sum;
+    }, 0);
+    return Math.round(total * 100) / 100;
+  }
+
+  async getShiftsHistory(limit = 30) {    await this.init();
     const res = this.db.exec(`
       SELECT * FROM shifts
       WHERE status = 'CLOSED'
@@ -3929,6 +4768,16 @@ class SQLiteService {
 
     this._enqueueSync('shift', id, 'OPEN', { id, shift_number, cashier_name, opened_at, opening_cash }, id);
     await this.flushToDisk();
+
+    this._recordAuditLogInternal(
+      cashier_name,
+      'SHIFT_OPEN',
+      'shifts',
+      String(id),
+      `فتح وردية #${shift_number} — المسؤول: ${cashier_name} — عهدة البداية ${Number(opening_cash).toFixed(2)} ج.م`,
+      { shiftId: id, actor: this._currentUser }
+    );
+
     return shiftData;
   }
 
@@ -4027,6 +4876,16 @@ class SQLiteService {
     // could miss the very shift it is named after.
     await this.flushToDisk();
     console.log(`🔒 Shift ${shiftId} closed: Expected=${expected}, Counted=${counted}, Discrepancy=${discrepancy}`);
+
+    this._recordAuditLogInternal(
+      dbShift.cashier_name || '',
+      'SHIFT_CLOSE',
+      'shifts',
+      shiftId,
+      `إغلاق وردية #${dbShift.shift_number || shiftId} — المتوقع ${expected.toFixed(2)} ج.م، المعدود ${counted.toFixed(2)} ج.م، `
+        + `${discrepancy === 0 ? 'مطابق تماماً' : (discrepancy > 0 ? `زيادة ${discrepancy.toFixed(2)} ج.م` : `عجز ${Math.abs(discrepancy).toFixed(2)} ج.م`)}`,
+      { shiftId, actor: this._currentUser }
+    );
 
     // Automatic SQLite Database Backup to offline backups folder
     try {
@@ -5035,9 +5894,9 @@ class SQLiteService {
           resolvedMedId = Date.now() + (++newMedSeq);
           const barcode = String(item.barcode).trim();
           this.db.run(
-            `INSERT INTO medicines (id, trade_name, trade_name_ar, barcode, price_box, price_strip, strips_per_box, stock_boxes, stock_strips, shelf, category, reorder_level, expiry)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            [resolvedMedId, item.trade_name || item.trade_name_ar, item.trade_name_ar, barcode, priceBox, parseFloat((priceBox / 2).toFixed(2)), 2, addedBoxes, 0, 'A-01', 'أدوية عامة', 3, itemExp]
+            `INSERT INTO medicines (id, trade_name, trade_name_ar, barcode, price_box, price_strip, strips_per_box, stock_boxes, stock_strips, shelf, category, reorder_level, expiry, manufacturer)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [resolvedMedId, item.trade_name || item.trade_name_ar, item.trade_name_ar, barcode, priceBox, parseFloat((priceBox / 2).toFixed(2)), 2, addedBoxes, 0, 'A-01', 'أدوية عامة', 3, itemExp, item.manufacturer || item.supplier || null]
           );
           item.medicine_id = resolvedMedId;
           createdNewMed = true;
@@ -5088,6 +5947,16 @@ class SQLiteService {
           );
         }
       }
+
+      this._recordAuditLogInternal(
+        '',
+        'PURCHASE',
+        'purchases',
+        String(id),
+        `فاتورة شراء #${id} من المورد [${supplier_name || 'غير محدد'}] — ${items.length} صنف بصافي ${Number(computedNetTotal).toFixed(2)} ج.م (${payment_method || 'كاش'})`
+          + (supplier_invoice_no ? ` — فاتورة المورد: ${supplier_invoice_no}` : ''),
+        { shiftId: activeShiftId, actor: this._currentUser }
+      );
 
       this.db.run('COMMIT;');
       this._enqueueSync('purchase', id || `${Date.now()}`, 'CREATE', {
@@ -5194,6 +6063,14 @@ class SQLiteService {
     }
 
     this.saveToDisk();
+    this._recordAuditLogInternal(
+      '',
+      'PURCHASE_ITEM_EDIT',
+      'purchase_items',
+      String(id),
+      `تعديل بند فاتورة شراء #${id}`,
+      { actor: this._currentUser }
+    );
     return id;
   }
 
@@ -5267,7 +6144,123 @@ class SQLiteService {
 
       this.db.run('COMMIT;');
       this.saveToDisk();
+      this._recordAuditLogInternal(
+        '',
+        'PURCHASE_ITEM_DELETE',
+        'purchase_items',
+        String(id),
+        `حذف بند (${totalBoxes} علبة) من فاتورة الشراء #${pi.purchase_id || '—'} وإرجاع المخزون`,
+        { actor: this._currentUser }
+      );
       return true;
+    } catch (e) {
+      try { this.db.run('ROLLBACK;'); } catch (_) {}
+      throw e;
+    }
+  }
+
+  // Remove one received batch from the shelf when it expires.
+  //
+  // A batch can leave in two ways and they are not the same money:
+  //   - returned to the supplier  -> the debt is credited (the supplier takes it back)
+  //   - destroyed (إتلاف)         -> the debt stays: the pharmacy already received
+  //                                  the goods and owes for them; it is a loss.
+  // The purchase invoice line is kept (emptied, not deleted) so the purchase
+  // history stays intact, and the stock leaves by the quantity that is really
+  // on the shelf instead of the original received quantity.
+  async closeExpiredPurchaseBatch(itemId, { reduceSupplierDebt = false } = {}) {
+    await this.init();
+    this._requirePermission('canManageStock');
+
+    const id = Number(itemId);
+    if (!id) return null;
+
+    this.db.run('BEGIN TRANSACTION;');
+    try {
+      const row = (this._formatRows(this.db.exec(
+        'SELECT id, purchase_id, medicine_id, quantity, bonus, remainder_units, net_box_price FROM purchase_items WHERE id = ? LIMIT 1',
+        [id]
+      )) || [])[0];
+      if (!row) {
+        this.db.run('ROLLBACK;');
+        return null;
+      }
+
+      // 1. Take the batch out of the shelf (across the three stock tiers)
+      const medId = Number(row.medicine_id);
+      let med = null;
+      if (medId) {
+        med = (this._formatRows(this.db.exec(
+          'SELECT stock_boxes, stock_strips, stock_units, strips_per_box, units_per_strip FROM medicines WHERE id = ? LIMIT 1',
+          [medId]
+        )) || [])[0];
+      }
+      const spb = Math.max(1, Number(med?.strips_per_box) || 1);
+      const ups = Math.max(1, Number(med?.units_per_strip) || 1);
+      const paidBoxes = Math.max(0, Number(row.quantity) || 0);
+      const bonusBoxes = Math.max(0, Number(row.bonus) || 0);
+      const remUnits = Math.max(0, Number(row.remainder_units) || 0);
+      // Include loose strips/units left from FEFO partial sales, otherwise a
+      // partly-sold batch would leave stock behind on the shelf.
+      const boxes = Math.round((paidBoxes + bonusBoxes + remUnits / (spb * ups)) * 100) / 100;
+      const costBox = Math.max(0, Number(row.net_box_price) || 0);
+      const amount = Math.round(boxes * costBox * 100) / 100;
+
+      if (med && boxes > 0) {
+        {
+          const current = (Number(med.stock_boxes) || 0)
+            + (Number(med.stock_strips) || 0) / spb
+            + (Number(med.stock_units) || 0) / (spb * ups);
+          const next = Math.max(0, current - boxes);
+          const nextBoxes = Math.floor(next + 1e-9);
+          const restUnits = Math.max(0, Math.round((next - nextBoxes) * spb * ups + 1e-9));
+          const nextStrips = Math.floor(restUnits / ups);
+          const nextUnits = Math.max(0, restUnits - nextStrips * ups);
+          this.db.run(
+            'UPDATE medicines SET stock_boxes = ?, stock_strips = ?, stock_units = ? WHERE id = ?',
+            [nextBoxes, nextStrips, nextUnits, medId]
+          );
+        }
+      }
+
+      // 2. Empty the batch, keep the purchase line as history
+      this.db.run(
+        'UPDATE purchase_items SET quantity = 0, bonus = 0, remainder_units = 0 WHERE id = ?',
+        [id]
+      );
+
+      // 3. Credit the supplier only when the boxes actually went back
+      let supplierCredited = 0;
+      if (reduceSupplierDebt && amount > 0 && row.purchase_id) {
+        const parent = (this._formatRows(this.db.exec(
+          'SELECT supplier_id, payment_method, supplier_name FROM purchases WHERE id = ? LIMIT 1',
+          [String(row.purchase_id)]
+        )) || [])[0];
+        const isCredit = String(parent?.payment_method || '').trim() === 'آجل';
+        const supplierId = Number(parent?.supplier_id) || 0;
+        if (isCredit && supplierId > 0) {
+          this.db.run(
+            `UPDATE suppliers
+             SET balance = CASE WHEN balance - ? < 0 THEN 0 ELSE ROUND(balance - ?, 2) END
+             WHERE id = ?`,
+            [amount, amount, supplierId]
+          );
+          supplierCredited = amount;
+        }
+      }
+
+      this.db.run('COMMIT;');
+      this.saveToDisk();
+      this._recordAuditLogInternal(
+        '',
+        reduceSupplierDebt ? 'SUPPLIER_RETURN_BATCH' : 'BATCH_DISPOSAL',
+        'purchase_items',
+        String(id),
+        `${reduceSupplierDebt ? 'مرتجع مورد' : 'إتلاف'} تشغيلة الفاتورة ${row.purchase_id || '-'} — ${boxes} علبة بقيمة ${amount.toFixed(2)} ج.م`
+        + (supplierCredited > 0 ? ` — خُصم من مديونية المورد ${supplierCredited.toFixed(2)} ج.م` : ''),
+        { actor: this._currentUser }
+      );
+      return { boxes, amount, supplierCredited };
     } catch (e) {
       try { this.db.run('ROLLBACK;'); } catch (_) {}
       throw e;
@@ -5343,7 +6336,9 @@ class SQLiteService {
         remainder_units: remUnits,
         cost_box: r.net_box_price || (r.price_box || 0) * 0.75,
         price_box: r.price_box || 0,
-        supplier_name: r.supplier_name || 'غير محدد',
+        supplier_name: String(r.purchase_id || '').startsWith('OPENING-')
+          ? 'رصيد افتتاحي (بدون مورد)'
+          : (r.supplier_name || 'غير محدد'),
         is_manual: false
       };
     });
@@ -5415,6 +6410,14 @@ class SQLiteService {
       : String(expiryValue || '').trim();
     this.db.run('UPDATE medicines SET expiry = ? WHERE id = ?', [normalized || null, id]);
     this.saveToDisk();
+    this._recordAuditLogInternal(
+      '',
+      'MEDICINE_EXPIRY_EDIT',
+      'medicine',
+      String(id),
+      `تعديل تاريخ انتهاء الصنف #${id} إلى ${normalized || 'بدون'}`,
+      { actor: this._currentUser }
+    );
     return normalized;
   }
 
@@ -5429,31 +6432,24 @@ class SQLiteService {
       [id]
     );
     this.saveToDisk();
+    this._recordAuditLogInternal(
+      '',
+      'STOCK_CLEAR',
+      'medicine',
+      String(id),
+      `تصفير مخزون وتاريخ انتهاء الصنف #${id}`,
+      { actor: this._currentUser }
+    );
     return true;
   }
 
   async getSuppliers() {
     await this.init();
-    let res = this.db.exec('SELECT * FROM suppliers ORDER BY id ASC');
-    let rows = this._formatRows(res);
-    if (!rows || rows.length === 0) {
-      // Seed default Egyptian distributors if empty
-      const defaults = [
-        [1, 'ابن سينا فارما (Ibnsina)', 'إدارة التوزيع', '01001234567', '19001', 0, 'موزع رئيسي معتمد'],
-        [2, 'الشركة المتحدة للصيادلة (UCP)', 'إدارة المبيعات', '01007654321', '19002', 0, 'موزع رئيسي معتمد'],
-        [3, 'فارما أوفرسيز (Pharma Overseas)', 'قسم الطلبيات', '01112233445', '19003', 0, 'موزع رئيسي معتمد'],
-        [4, 'مالتي فارما (Multi Pharma)', 'خدمة العملاء', '01223344556', '19004', 0, 'موزع أدوية معتمد'],
-        [5, 'شركة الشرق الأوسط (Middle East)', 'مندوب المنطقة', '01011223344', '19005', 0, 'موزع أدوية'],
-        [6, 'شركة رامكو فارما (Ramco)', 'المبيعات', '01022334455', '19006', 0, 'موزع أدوية']
-      ];
-      for (const d of defaults) {
-        this.db.run(`INSERT OR IGNORE INTO suppliers (id, name, contact_person, phone, hotline, balance, notes) VALUES (?, ?, ?, ?, ?, ?, ?);`, d);
-      }
-      this.saveToDisk();
-      res = this.db.exec('SELECT * FROM suppliers ORDER BY id ASC');
-      rows = this._formatRows(res);
-    }
-    return rows;
+    // Never invent distributors: a fresh pharmacy starts with an empty list
+    // and adds its real suppliers. (The old fake names/phone numbers used to
+    // be re-seeded every time the table was empty, even after deletion.)
+    const res = this.db.exec('SELECT * FROM suppliers ORDER BY id ASC');
+    return this._formatRows(res) || [];
   }
 
   async adjustMedicineStock(medicineId, boxDelta) {
@@ -5549,6 +6545,14 @@ class SQLiteService {
     ]);
     stmt.free();
     this.saveToDisk();
+    this._recordAuditLogInternal(
+      cashierName || '',
+      kind === 'DAMAGE' || kind === 'DISPOSAL' ? 'DAMAGE_RETURN' : 'SUPPLIER_RETURN',
+      'supplier_returns',
+      null,
+      `${kind === 'DAMAGE' || kind === 'DISPOSAL' ? 'إتلاف' : 'مرتجع'} إلى المورد [${supplierName || 'شركة التوزيع'}] — ${Number(itemsCount) || 0} صنف بقيمة ${parsedAmount.toFixed(2)} ج.م${details ? ` — ${details}` : ''}`,
+      { shiftId: activeShiftId, actor: this._currentUser }
+    );
     this._enqueueSync('supplier_return', `${activeShiftId || 'NA'}-${Date.now()}`, 'CREATE', {
       supplierName, amount: parsedAmount, itemsCount, kind, details, shiftId: activeShiftId
     }, activeShiftId);
@@ -5568,6 +6572,14 @@ class SQLiteService {
       [delta, delta, name]
     );
     this.saveToDisk();
+    this._recordAuditLogInternal(
+      '',
+      'SUPPLIER_BALANCE_ADJUST',
+      'suppliers',
+      name,
+      `تعديل رصيد المورد [${name}] بمقدار ${delta.toFixed(2)} ج.م`,
+      { actor: this._currentUser }
+    );
     this._enqueueSync('supplier_balance', name, 'ADJUST', { supplierName: name, amountDelta: delta });
   }
 
@@ -5582,7 +6594,7 @@ class SQLiteService {
       'medicines', 'suppliers', 'customers', 'customer_ledger',
       'invoices', 'invoice_items', 'sale_refunds',
       'shifts', 'purchases', 'purchase_items', 'expenses', 'fixed_expenses',
-      'supplier_returns', 'stock_takes', 'expiry_batches',
+      'supplier_returns', 'supplier_ledger', 'stock_takes', 'expiry_batches',
       // Logs & sync
       'audit_logs', 'sync_queue'
     ];
@@ -5602,6 +6614,14 @@ class SQLiteService {
         data[table] = { columns: [], rows: [] };
       }
     }
+    this._recordAuditLogInternal(
+      '',
+      'BACKUP_EXPORT',
+      'database',
+      null,
+      `تصدير نسخة احتياطية كاملة (${tables.length} جدول)`,
+      { actor: this._currentUser }
+    );
     return data;
   }
 
@@ -5620,7 +6640,14 @@ class SQLiteService {
       try { baked = await this._loadBakedCatalog(); } catch (e) { baked = null; }
     }
 
-    const PROTECTED_TABLES = new Set(['app_users', 'system_license', 'license_revocations']);
+    const PROTECTED_TABLES = new Set([
+      'app_users',
+      'system_license',
+      'license_revocations',
+      // The audit trail is append-only device history: a restore must never
+      // delete or overwrite it, otherwise a backup file could erase evidence.
+      'audit_logs'
+    ]);
 
     this.db.run('BEGIN TRANSACTION;');
     try {
@@ -5706,6 +6733,14 @@ class SQLiteService {
 
       this.db.run('COMMIT;');
       this.saveToDisk();
+      this._recordAuditLogInternal(
+        '',
+        'BACKUP_RESTORE',
+        'database',
+        null,
+        `استعادة نسخة احتياطية — الأصناف: ${Array.isArray(medPayload?.rows) ? medPayload.rows.length : 0}، الجداول: ${Object.keys(data).length}`,
+        { actor: this._currentUser }
+      );
       return true;
     } catch (e) {
       this.db.run('ROLLBACK;');
@@ -6037,6 +7072,14 @@ class SQLiteService {
     `, [id, name, contact, phone, hotline, balance, notes]);
     this.saveToDisk();
     this._enqueueSync('supplier', id, 'UPSERT', { id, name, contact_person: contact, phone, hotline, balance, notes });
+    this._recordAuditLogInternal(
+      '',
+      'SUPPLIER_SAVE',
+      'suppliers',
+      String(id),
+      `حفظ بيانات المورد [${name}] — مسؤول ${contact || 'غير محدد'}، هاتف ${phone || 'بدون'}، الرصيد ${balance.toFixed(2)} ج.م`,
+      { actor: this._currentUser }
+    );
     return { id, name, contact_person: contact, phone, hotline, balance, notes };
   }
 
@@ -6169,10 +7212,18 @@ class SQLiteService {
       const countRes = this.db.exec('SELECT COUNT(*) FROM medicines');
       const totalItems = countRes[0]?.values[0]?.[0] || 0;
 
-      const sumRes = this.db.exec('SELECT SUM(price_box * stock_boxes + price_strip * stock_strips) FROM medicines');
+      // ONE definition of inventory value across every screen: full boxes +
+      // loose strips + loose units, each at its own retail price.
+      const sumRes = this.db.exec(`
+        SELECT SUM(
+          COALESCE(stock_boxes, 0) * COALESCE(price_box, 0) +
+          COALESCE(stock_strips, 0) * COALESCE(price_strip, 0) +
+          COALESCE(stock_units, 0) * COALESCE(price_unit, 0)
+        ) FROM medicines
+      `);
       const totalRetailValue = Number(sumRes[0]?.values[0]?.[0]) || 0;
 
-      const outOfStockRes = this.db.exec('SELECT COUNT(*) FROM medicines WHERE stock_boxes = 0 AND stock_strips = 0');
+      const outOfStockRes = this.db.exec('SELECT COUNT(*) FROM medicines WHERE COALESCE(stock_boxes,0) = 0 AND COALESCE(stock_strips,0) = 0 AND COALESCE(stock_units,0) = 0');
       const outOfStockCount = outOfStockRes[0]?.values[0]?.[0] || 0;
 
       const nearEmptyRes = this.db.exec('SELECT COUNT(*) FROM medicines WHERE stock_boxes > 0 AND stock_boxes <= reorder_level');
@@ -6263,6 +7314,766 @@ class SQLiteService {
     `;
     const res = this.db.exec(sql);
     return this._formatRows(res);
+  }
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // MANAGEMENT ACCOUNTS & REPORTS
+  // Suppliers / customers statements, purchases & sales journals, stock
+  // movement, manufacturers, expenses, cash movement and income statement.
+  // Everything is read from the local SQLite file (100% offline).
+  // ─────────────────────────────────────────────────────────────────────────
+
+  _rangeClause(column, from, to, params) {
+    let sql = '';
+    if (from) {
+      sql += ` AND date(${column}) >= date(?)`;
+      params.push(String(from));
+    }
+    if (to) {
+      sql += ` AND date(${column}) <= date(?)`;
+      params.push(String(to));
+    }
+    return sql;
+  }
+
+  async getSupplierAccounts() {
+    await this.init();
+    const res = this.db.exec(`
+      SELECT
+        s.*,
+        COALESCE(SUM(CASE WHEN COALESCE(p.status, 'RECEIVED') <> 'CANCELLED' THEN p.net_total ELSE 0 END), 0) AS total_purchases,
+        COUNT(p.id) AS invoices_count,
+        MAX(p.date_time) AS last_purchase_at
+      FROM suppliers s
+      LEFT JOIN purchases p
+        ON p.supplier_id = s.id
+        OR (p.supplier_id IS NULL AND LOWER(TRIM(p.supplier_name)) = LOWER(TRIM(s.name)))
+      GROUP BY s.id
+      ORDER BY s.balance DESC, s.name ASC
+    `);
+    return this._formatRows(res);
+  }
+
+  async getSupplierStatement({ supplierId = null, supplierName = '' } = {}) {
+    await this.init();
+    let supplier = null;
+    if (Number(supplierId) > 0) {
+      supplier = this._formatRows(this.db.exec('SELECT * FROM suppliers WHERE id = ? LIMIT 1', [Number(supplierId)]))[0] || null;
+    }
+    if (!supplier && String(supplierName || '').trim()) {
+      supplier = this._formatRows(
+        this.db.exec('SELECT * FROM suppliers WHERE LOWER(TRIM(name)) = LOWER(TRIM(?)) LIMIT 1', [String(supplierName).trim()])
+      )[0] || null;
+    }
+    if (!supplier) return { supplier: null, opening: 0, rows: [], totalDebit: 0, totalCredit: 0, closing: 0 };
+
+    const rows = [];
+    const purchases = this._formatRows(this.db.exec(
+      `SELECT * FROM purchases
+       WHERE supplier_id = ? OR (supplier_id IS NULL AND LOWER(TRIM(supplier_name)) = LOWER(TRIM(?)))
+       ORDER BY date_time ASC, rowid ASC`,
+      [Number(supplier.id), supplier.name]
+    ));
+    for (const p of purchases) {
+      const amount = Number(p.net_total) || 0;
+      if (amount <= 0) continue;
+      rows.push({
+        date_time: p.date_time,
+        type: 'PURCHASE',
+        ref_no: p.supplier_invoice_no || p.id,
+        description: `فاتورة مشتريات ${p.supplier_invoice_no ? `#${p.supplier_invoice_no}` : ''}`.trim(),
+        debit: amount,
+        credit: 0
+      });
+      if (p.payment_method === 'كاش' || p.payment_method === 'نقدي') {
+        rows.push({
+          date_time: p.date_time,
+          type: 'PURCHASE_CASH',
+          ref_no: p.supplier_invoice_no || p.id,
+          description: 'سداد الفاتورة نقداً عند الاستلام',
+          debit: 0,
+          credit: amount
+        });
+      }
+    }
+
+    const returns = this._formatRows(this.db.exec(
+      `SELECT * FROM supplier_returns
+       WHERE LOWER(TRIM(supplier_name)) = LOWER(TRIM(?))
+       ORDER BY date_time ASC, id ASC`,
+      [supplier.name]
+    ));
+    for (const r of returns) {
+      const amount = Number(r.amount) || 0;
+      if (amount <= 0) continue;
+      rows.push({
+        date_time: r.date_time,
+        type: 'RETURN',
+        ref_no: r.id,
+        description: r.details || 'مرتجع / إتلاف بضاعة للمورد',
+        debit: 0,
+        credit: amount
+      });
+    }
+
+    const ledger = this._formatRows(this.db.exec(
+      `SELECT * FROM supplier_ledger
+       WHERE supplier_id = ? OR LOWER(TRIM(supplier_name)) = LOWER(TRIM(?))
+       ORDER BY date_time ASC, id ASC`,
+      [Number(supplier.id), supplier.name]
+    ));
+    for (const l of ledger) {
+      rows.push({
+        date_time: l.date_time,
+        type: l.type,
+        ref_no: l.ref_no,
+        description: l.description || (l.type === 'DISCOUNT' ? 'خصم من حساب المورد' : 'سداد للمورد'),
+        debit: Number(l.debit) || 0,
+        credit: Number(l.credit) || 0
+      });
+    }
+
+    const timeKey = (v) => {
+      const t = Date.parse(String(v || ''));
+      return Number.isFinite(t) ? t : 0;
+    };
+    rows.sort((a, b) => (timeKey(a.date_time) - timeKey(b.date_time)) || String(a.date_time || '').localeCompare(String(b.date_time || '')));
+
+    const closing = Math.round((Number(supplier.balance) || 0) * 100) / 100;
+    const totalDebit = Math.round(rows.reduce((s, r) => s + r.debit, 0) * 100) / 100;
+    const totalCredit = Math.round(rows.reduce((s, r) => s + r.credit, 0) * 100) / 100;
+    const opening = Math.round((closing - (totalDebit - totalCredit)) * 100) / 100;
+
+    // Any difference between the stored balance and the recorded movements
+    // (payments made before this ledger existed, manual corrections) is shown
+    // as an explicit opening balance so the statement always reconciles:
+    // opening + debits - credits = current balance.
+    if (Math.abs(opening) > 0.009) {
+      rows.unshift({
+        date_time: '',
+        type: 'OPENING',
+        ref_no: '',
+        description: 'رصيد افتتاحي / حركات سابقة غير مسجّلة في الكشف',
+        debit: opening > 0 ? opening : 0,
+        credit: opening < 0 ? -opening : 0,
+        is_opening: true
+      });
+    }
+
+    let running = 0;
+    for (const r of rows) {
+      running = Math.round((running + r.debit - r.credit) * 100) / 100;
+      r.balance = running;
+    }
+
+    return { supplier, opening, rows, totalDebit, totalCredit, closing };
+  }
+
+  _findSupplierRow(supplierId, supplierName) {
+    let supplier = null;
+    if (Number(supplierId) > 0) {
+      supplier = this._formatRows(this.db.exec('SELECT * FROM suppliers WHERE id = ? LIMIT 1', [Number(supplierId)]))[0] || null;
+    }
+    if (!supplier && String(supplierName || '').trim()) {
+      supplier = this._formatRows(
+        this.db.exec('SELECT * FROM suppliers WHERE LOWER(TRIM(name)) = LOWER(TRIM(?)) LIMIT 1', [String(supplierName).trim()])
+      )[0] || null;
+    }
+    return supplier;
+  }
+
+  async paySupplier({ supplierId = null, supplierName = '', amount = 0, method = 'كاش', note = '', actor = null } = {}) {
+    await this.init();
+    this._requirePermission('canManageCash');
+    const user = actor || this._requireAuth();
+    const supplier = this._findSupplierRow(supplierId, supplierName);
+    if (!supplier) throw new Error('المورد غير موجود.');
+    const value = Math.round((Number(amount) || 0) * 100) / 100;
+    const balance = Math.round((Number(supplier.balance) || 0) * 100) / 100;
+    if (value <= 0) throw new Error('قيمة السداد يجب أن تكون أكبر من صفر.');
+    if (value > balance + 0.009) throw new Error(`المبلغ أكبر من مديونية المورد (${balance.toFixed(2)} ج.م).`);
+
+    const isCash = method === 'كاش';
+    if (isCash) {
+      const open = await this.getCurrentShift();
+      const available = Number(open?.expected_cash) || 0;
+      if (open && value > available + 0.009) {
+        throw new Error(`النقدية المتاحة في الدرج (${available.toFixed(2)} ج.م) لا تكفي لسداد ${value.toFixed(2)} ج.م.`);
+      }
+    }
+
+    const newBalance = Math.round((balance - value) * 100) / 100;
+    this.db.run('BEGIN TRANSACTION;');
+    try {
+      this.db.run(
+        `INSERT INTO supplier_ledger (supplier_id, supplier_name, date_time, type, ref_no, description, debit, credit, balance, method)
+         VALUES (?, ?, ?, 'PAYMENT', ?, ?, 0, ?, ?, ?)`,
+        [
+          Number(supplier.id), supplier.name, new Date().toISOString(),
+          `PAY-${Date.now()}`, String(note || '').trim() || `سداد للمورد (${method})`,
+          value, newBalance, method
+        ]
+      );
+      this.db.run('UPDATE suppliers SET balance = ? WHERE id = ?', [newBalance, Number(supplier.id)]);
+      if (isCash) {
+        this.db.run(
+          `UPDATE shifts SET petty_expenses = petty_expenses + ?,
+             expected_cash = opening_cash + cash_sales + debt_collections - (petty_expenses + ?)
+           WHERE status = 'OPEN'`,
+          [value, value]
+        );
+      }
+      this._recordAuditLogInternal(
+        user?.username || user?.full_name || 'system',
+        'SUPPLIER_PAYMENT', 'suppliers', String(supplier.id),
+        `سداد ${value.toFixed(2)} ج.م للمورد [${supplier.name}] (${method})`
+      );
+      this.db.run('COMMIT;');
+    } catch (e) {
+      this.db.run('ROLLBACK;');
+      throw e;
+    }
+    this._enqueueSync('supplier_payment', `PAY-${Date.now()}`, 'CREATE', {
+      supplierId: supplier.id, supplierName: supplier.name, amount: value, method
+    });
+    await this.flushToDisk();
+    return { balance: newBalance, amount: value };
+  }
+
+  async applySupplierDiscount({ supplierId = null, supplierName = '', amount = 0, note = '', actor = null } = {}) {
+    await this.init();
+    this._requirePermission('canManageStock');
+    const user = actor || this._requireAuth();
+    const supplier = this._findSupplierRow(supplierId, supplierName);
+    if (!supplier) throw new Error('المورد غير موجود.');
+    const value = Math.round((Number(amount) || 0) * 100) / 100;
+    const balance = Math.round((Number(supplier.balance) || 0) * 100) / 100;
+    if (value <= 0) throw new Error('قيمة الخصم يجب أن تكون أكبر من صفر.');
+    if (value > balance + 0.009) throw new Error(`قيمة الخصم أكبر من مديونية المورد (${balance.toFixed(2)} ج.م).`);
+
+    const newBalance = Math.round((balance - value) * 100) / 100;
+    this.db.run(
+      `INSERT INTO supplier_ledger (supplier_id, supplier_name, date_time, type, ref_no, description, debit, credit, balance, method)
+       VALUES (?, ?, ?, 'DISCOUNT', ?, ?, 0, ?, ?, 'خصم')`,
+      [
+        Number(supplier.id), supplier.name, new Date().toISOString(),
+        `DISC-${Date.now()}`, String(note || '').trim() || 'خصم من حساب المورد',
+        value, newBalance
+      ]
+    );
+    this.db.run('UPDATE suppliers SET balance = ? WHERE id = ?', [newBalance, Number(supplier.id)]);
+    this._recordAuditLogInternal(
+      user?.username || user?.full_name || 'system',
+      'SUPPLIER_DISCOUNT', 'suppliers', String(supplier.id),
+      `خصم ${value.toFixed(2)} ج.م من حساب المورد [${supplier.name}]`
+    );
+    await this.flushToDisk();
+    return { balance: newBalance, amount: value };
+  }
+
+  async getCustomersWithStats() {
+    await this.init();
+    const res = this.db.exec(`
+      SELECT
+        c.*,
+        (SELECT MAX(date_time) FROM customer_ledger l WHERE l.customer_id = c.id) AS last_activity,
+        (SELECT COUNT(*) FROM invoices i WHERE LOWER(TRIM(i.customer_name)) = LOWER(TRIM(c.name))) AS invoices_count
+      FROM customers c
+      ORDER BY c.balance DESC, c.name ASC
+    `);
+    return this._formatRows(res);
+  }
+
+  async getCustomerStatement(customerId) {
+    await this.init();
+    const id = Number(customerId) || 0;
+    const customer = this._formatRows(this.db.exec('SELECT * FROM customers WHERE id = ? LIMIT 1', [id]))[0] || null;
+    if (!customer) return { customer: null, rows: [], totalDebit: 0, totalCredit: 0, closing: 0 };
+    const rows = this._formatRows(this.db.exec(
+      'SELECT * FROM customer_ledger WHERE customer_id = ? ORDER BY date_time ASC, id ASC',
+      [id]
+    )).map((r) => ({
+      date_time: r.date_time,
+      type: r.type,
+      ref_no: r.ref_no,
+      description: r.description,
+      debit: Number(r.debit) || 0,
+      credit: Number(r.credit) || 0,
+      balance: Number(r.balance) || 0
+    }));
+    return {
+      customer,
+      rows,
+      totalDebit: Math.round(rows.reduce((s, r) => s + r.debit, 0) * 100) / 100,
+      totalCredit: Math.round(rows.reduce((s, r) => s + r.credit, 0) * 100) / 100,
+      closing: Math.round((Number(customer.balance) || 0) * 100) / 100
+    };
+  }
+
+  async applyCustomerDiscount(customerId, amount, reason = '') {
+    await this.init();
+    this._requirePermission('canManageCash');
+    const actor = this._requireAuth();
+    const id = Number(customerId) || 0;
+    const customer = this._formatRows(this.db.exec('SELECT * FROM customers WHERE id = ? LIMIT 1', [id]))[0] || null;
+    if (!customer) throw new Error('العميل غير موجود.');
+    const value = Math.round((Number(amount) || 0) * 100) / 100;
+    const balance = Math.round((Number(customer.balance) || 0) * 100) / 100;
+    if (value <= 0) throw new Error('قيمة الخصم يجب أن تكون أكبر من صفر.');
+    if (value > balance + 0.009) throw new Error(`قيمة الخصم أكبر من مديونية العميل (${balance.toFixed(2)} ج.م).`);
+
+    const newBalance = Math.round((balance - value) * 100) / 100;
+    this.db.run('BEGIN TRANSACTION;');
+    try {
+      this.db.run('UPDATE customers SET balance = ? WHERE id = ?', [newBalance, id]);
+      this.db.run(
+        `INSERT INTO customer_ledger (customer_id, date_time, type, ref_no, description, debit, credit, balance)
+         VALUES (?, ?, 'DISCOUNT', ?, ?, 0, ?, ?)`,
+        [
+          id, new Date().toISOString(), `DISC-${Date.now()}`,
+          String(reason || '').trim() || 'خصم من حساب العميل',
+          value, newBalance
+        ]
+      );
+      this._recordAuditLogInternal(
+        actor?.username || actor?.full_name || 'system',
+        'CUSTOMER_DISCOUNT', 'customers', String(id),
+        `خصم ${value.toFixed(2)} ج.م من حساب العميل [${customer.name}]`
+      );
+      this.db.run('COMMIT;');
+    } catch (e) {
+      this.db.run('ROLLBACK;');
+      throw e;
+    }
+    this._enqueueSync('customer_discount', `DISC-${Date.now()}`, 'CREATE', {
+      customerId: id, customerName: customer.name, amount: value
+    });
+    await this.flushToDisk();
+    return { balance: newBalance, amount: value };
+  }
+
+  async getStockBalances({ excludeZero = true, belowReorder = false, search = '', category = '', limit = 5000 } = {}) {
+    await this.init();
+    const params = [];
+    let sql = `
+      SELECT *,
+        (COALESCE(stock_boxes,0)
+          + COALESCE(stock_strips,0) / MAX(1, COALESCE(strips_per_box,1))
+          + COALESCE(stock_units,0) / (MAX(1, COALESCE(strips_per_box,1)) * MAX(1, COALESCE(units_per_strip,1)))
+        ) AS effective_stock,
+        COALESCE(NULLIF(TRIM(manufacturer), ''), NULLIF(TRIM(preferred_supplier), ''), 'غير محدد') AS company_name
+      FROM medicines
+      WHERE 1=1
+    `;
+    if (excludeZero) {
+      sql += ` AND (COALESCE(stock_boxes,0) + COALESCE(stock_strips,0) + COALESCE(stock_units,0)) > 0`;
+    }
+    if (belowReorder) {
+      sql += ` AND (COALESCE(stock_boxes,0) + COALESCE(stock_strips,0) / MAX(1, COALESCE(strips_per_box,1))
+        + COALESCE(stock_units,0) / (MAX(1, COALESCE(strips_per_box,1)) * MAX(1, COALESCE(units_per_strip,1)))
+      ) <= COALESCE(reorder_level, 5)`;
+    }
+    if (String(search || '').trim()) {
+      sql += ` AND (LOWER(trade_name_ar) LIKE ? OR LOWER(trade_name) LIKE ? OR LOWER(COALESCE(generic_name,'')) LIKE ? OR COALESCE(barcode,'') LIKE ?)`;
+      const q = `%${String(search).trim().toLowerCase()}%`;
+      params.push(q, q, q, `%${String(search).trim()}%`);
+    }
+    if (String(category || '').trim()) {
+      sql += ' AND category = ?';
+      params.push(String(category).trim());
+    }
+    sql += ` ORDER BY trade_name_ar ASC LIMIT ${Math.max(1, Math.min(20000, Number(limit) || 5000))}`;
+    return this._formatRows(this.db.exec(sql, params));
+  }
+
+  async getManufacturerSummary() {
+    await this.init();
+    const res = this.db.exec(`
+      SELECT
+        COALESCE(NULLIF(TRIM(manufacturer), ''), NULLIF(TRIM(preferred_supplier), ''), 'غير محدد') AS manufacturer,
+        COUNT(*) AS items_count,
+        SUM(CASE WHEN (COALESCE(stock_boxes,0) + COALESCE(stock_strips,0) + COALESCE(stock_units,0)) > 0 THEN 1 ELSE 0 END) AS items_in_stock,
+        COALESCE(SUM(stock_boxes), 0) AS stock_boxes,
+        -- Same valuation formula as getInventoryStats(): boxes + strips + units.
+        COALESCE(SUM(
+          COALESCE(stock_boxes, 0) * COALESCE(price_box, 0) +
+          COALESCE(stock_strips, 0) * COALESCE(price_strip, 0) +
+          COALESCE(stock_units, 0) * COALESCE(price_unit, 0)
+        ), 0) AS stock_retail_value
+      FROM medicines
+      GROUP BY 1
+      ORDER BY items_count DESC, manufacturer ASC
+    `);
+    return this._formatRows(res);
+  }
+
+  async getMedicinesByManufacturer(manufacturer, limit = 2000) {
+    await this.init();
+    const name = String(manufacturer || 'غير محدد').trim();
+    const res = this.db.exec(`
+      SELECT *,
+        COALESCE(NULLIF(TRIM(manufacturer), ''), NULLIF(TRIM(preferred_supplier), ''), 'غير محدد') AS company_name
+      FROM medicines
+      WHERE COALESCE(NULLIF(TRIM(manufacturer), ''), NULLIF(TRIM(preferred_supplier), ''), 'غير محدد') = ?
+      ORDER BY trade_name_ar ASC
+      LIMIT ${Math.max(1, Math.min(10000, Number(limit) || 2000))}
+    `, [name]);
+    return this._formatRows(res);
+  }
+
+  async getStockMovementReport({ from = '', to = '', limit = 5000 } = {}) {
+    await this.init();
+    const paramsIn = [];
+    const paramsOut = [];
+    const inRange = this._rangeClause('p.date_time', from, to, paramsIn);
+    const outRange = this._rangeClause('inv.date_time', from, to, paramsOut);
+    const sql = `
+      SELECT
+        m.id AS medicine_id,
+        m.trade_name_ar,
+        m.trade_name,
+        COALESCE(NULLIF(TRIM(m.manufacturer), ''), NULLIF(TRIM(m.preferred_supplier), ''), 'غير محدد') AS company_name,
+        COALESCE(m.strips_per_box, 1) AS strips_per_box,
+        COALESCE(m.units_per_strip, 1) AS units_per_strip,
+        COALESCE(m.stock_boxes, 0) AS stock_boxes,
+        COALESCE(m.stock_strips, 0) AS stock_strips,
+        COALESCE(m.stock_units, 0) AS stock_units,
+        COALESCE(pin.in_boxes, 0) AS in_boxes,
+        COALESCE(iout.out_units, 0) AS out_units,
+        COALESCE(rin.returned_units, 0) AS returned_units
+      FROM medicines m
+      LEFT JOIN (
+        SELECT pi.medicine_id, SUM(COALESCE(pi.quantity,0) + COALESCE(pi.bonus,0)) AS in_boxes
+        FROM purchase_items pi
+        JOIN purchases p ON p.id = pi.purchase_id
+        WHERE 1=1 ${inRange}
+        GROUP BY pi.medicine_id
+      ) pin ON pin.medicine_id = m.id
+      LEFT JOIN (
+        SELECT ii.medicine_id,
+          SUM(CASE COALESCE(ii.unit_type, 'box')
+                WHEN 'box' THEN ii.quantity * MAX(1, COALESCE(m2.strips_per_box,1)) * MAX(1, COALESCE(m2.units_per_strip,1))
+                WHEN 'strip' THEN ii.quantity * MAX(1, COALESCE(m2.units_per_strip,1))
+                ELSE ii.quantity END) AS out_units
+        FROM invoice_items ii
+        JOIN invoices inv ON inv.id = ii.invoice_id
+        LEFT JOIN medicines m2 ON m2.id = ii.medicine_id
+        WHERE 1=1 ${outRange}
+        GROUP BY ii.medicine_id
+      ) iout ON iout.medicine_id = m.id
+      LEFT JOIN (
+        SELECT ii.medicine_id,
+          SUM(CASE COALESCE(ii.unit_type, 'box')
+                WHEN 'box' THEN ii.quantity * MAX(1, COALESCE(m3.strips_per_box,1)) * MAX(1, COALESCE(m3.units_per_strip,1))
+                WHEN 'strip' THEN ii.quantity * MAX(1, COALESCE(m3.units_per_strip,1))
+                ELSE ii.quantity END) AS returned_units
+        FROM invoice_items ii
+        JOIN invoices inv ON inv.id = ii.invoice_id
+        JOIN sale_refunds sr ON sr.invoice_id = inv.id
+        LEFT JOIN medicines m3 ON m3.id = ii.medicine_id
+        WHERE 1=1 ${outRange}
+        GROUP BY ii.medicine_id
+      ) rin ON rin.medicine_id = m.id
+      WHERE COALESCE(pin.in_boxes,0) <> 0 OR COALESCE(iout.out_units,0) <> 0
+      ORDER BY (COALESCE(pin.in_boxes,0) + COALESCE(iout.out_units,0)/MAX(1, COALESCE(m.strips_per_box,1)*COALESCE(m.units_per_strip,1))) DESC
+      LIMIT ${Math.max(1, Math.min(20000, Number(limit) || 5000))}
+    `;
+    const allParams = [...paramsIn, ...paramsOut, ...paramsOut];
+    return this._formatRows(this.db.exec(sql, allParams));
+  }
+
+  async getPurchasesReport({ from = '', to = '', supplierId = null, limit = 3000 } = {}) {
+    await this.init();
+    const params = [];
+    let sql = `
+      SELECT p.*, p.id AS invoice_code, p.date_time AS purchase_date,
+        COALESCE(s.name, p.supplier_name) AS supplier_display
+      FROM purchases p
+      LEFT JOIN suppliers s ON s.id = p.supplier_id
+      WHERE 1=1
+    `;
+    sql += this._rangeClause('p.date_time', from, to, params);
+    if (Number(supplierId) > 0) {
+      sql += ' AND (p.supplier_id = ? OR LOWER(TRIM(p.supplier_name)) = LOWER(TRIM((SELECT name FROM suppliers WHERE id = ?))))';
+      params.push(Number(supplierId), Number(supplierId));
+    }
+    sql += ` ORDER BY p.date_time DESC LIMIT ${Math.max(1, Math.min(10000, Number(limit) || 3000))}`;
+    return this._formatRows(this.db.exec(sql, params));
+  }
+
+  async getSalesJournal({ from = '', to = '', limit = 3000 } = {}) {
+    await this.init();
+    const params = [];
+    let sql = `
+      SELECT i.*,
+        (SELECT COUNT(*) FROM invoice_items ii WHERE ii.invoice_id = i.id) AS items_count,
+        COALESCE((SELECT SUM(r.refund_amount) FROM sale_refunds r WHERE r.invoice_id = i.id), 0) AS refunded_total,
+        COALESCE((SELECT COUNT(*) FROM sale_refunds r WHERE r.invoice_id = i.id), 0) AS refunds_count
+      FROM invoices i
+      WHERE 1=1
+    `;
+    sql += this._rangeClause('i.date_time', from, to, params);
+    sql += ` ORDER BY i.date_time DESC LIMIT ${Math.max(1, Math.min(10000, Number(limit) || 3000))}`;
+    const rows = this._formatRows(this.db.exec(sql, params));
+    // A refund gives the revenue back AND puts the goods back on the shelf, so
+    // the profit of the refunded part must be reversed too. The cost share is
+    // taken from the original invoice at the same ratio as the refunded amount.
+    return rows.map((r) => {
+      const retail = Number(r.total_retail) || 0;
+      const cost = Number(r.total_cost) || 0;
+      const profit = Number(r.total_profit) || 0;
+      const refunded = Number(r.refunded_total) || 0;
+      const refundedCost = retail > 0
+        ? Math.round(cost * Math.min(1, refunded / retail) * 100) / 100
+        : 0;
+      const netProfit = Math.round((profit - (refunded - refundedCost)) * 100) / 100;
+      return { ...r, refunded_cost: refundedCost, net_profit: netProfit };
+    });
+  }
+
+  async getCashMovements({ from = '', to = '', limit = 5000 } = {}) {
+    await this.init();
+    const movements = [];
+    const push = (row) => movements.push(row);
+
+    const invoiceParams = [];
+    let invoiceSql = `SELECT * FROM invoices WHERE 1=1`;
+    invoiceSql += this._rangeClause('date_time', from, to, invoiceParams);
+    for (const inv of this._formatRows(this.db.exec(invoiceSql, invoiceParams))) {
+      const method = String(inv.payment_method || 'كاش');
+      let cash = 0;
+      if (method === 'كاش') cash = Number(inv.total_retail) || 0;
+      else if (method === 'مختلط') cash = Number(inv.paid_cash) || 0;
+      if (cash > 0) {
+        push({
+          date_time: inv.date_time,
+          type: 'SALE',
+          description: `فاتورة بيع #${inv.id}`,
+          ref_no: inv.id,
+          in_amount: cash,
+          out_amount: 0,
+          user_name: inv.cashier_name || ''
+        });
+      }
+    }
+
+    const refundParams = [];
+    let refundSql = `
+      SELECT r.*, i.payment_method, i.total_retail, i.paid_cash, i.id AS invoice_number
+      FROM sale_refunds r
+      LEFT JOIN invoices i ON i.id = r.invoice_id
+      WHERE 1=1
+    `;
+    refundSql += this._rangeClause('r.date_time', from, to, refundParams);
+    for (const r of this._formatRows(this.db.exec(refundSql, refundParams))) {
+      const total = Number(r.total_retail) || 0;
+      const amount = Number(r.refund_amount) || 0;
+      let cash = 0;
+      if (r.payment_method === 'كاش') cash = amount;
+      else if (r.payment_method === 'مختلط' && total > 0) cash = amount * ((Number(r.paid_cash) || 0) / total);
+      if (cash > 0) {
+        push({
+          date_time: r.date_time,
+          type: 'REFUND',
+          description: `مرتجع فاتورة #${r.invoice_number || r.invoice_id}`,
+          ref_no: r.invoice_id,
+          in_amount: 0,
+          out_amount: Math.round(cash * 100) / 100,
+          user_name: r.cashier_name || ''
+        });
+      }
+    }
+
+    const ledgerParams = [];
+    let ledgerSql = `SELECT * FROM customer_ledger WHERE type = 'PAYMENT'`;
+    ledgerSql += this._rangeClause('date_time', from, to, ledgerParams);
+    for (const l of this._formatRows(this.db.exec(ledgerSql, ledgerParams))) {
+      if (!/كاش/.test(String(l.description || ''))) continue;
+      if (!(Number(l.credit) > 0)) continue;
+      push({
+        date_time: l.date_time,
+        type: 'CUSTOMER_PAYMENT',
+        description: l.description || 'تحصيل مديونية عميل',
+        ref_no: l.ref_no,
+        in_amount: Number(l.credit) || 0,
+        out_amount: 0,
+        user_name: ''
+      });
+    }
+
+    const supParams = [];
+    let supSql = `SELECT * FROM supplier_ledger WHERE type = 'PAYMENT' AND method = 'كاش'`;
+    supSql += this._rangeClause('date_time', from, to, supParams);
+    for (const s of this._formatRows(this.db.exec(supSql, supParams))) {
+      if (!(Number(s.credit) > 0)) continue;
+      push({
+        date_time: s.date_time,
+        type: 'SUPPLIER_PAYMENT',
+        description: `سداد مورد: ${s.supplier_name}`,
+        ref_no: s.ref_no,
+        in_amount: 0,
+        out_amount: Number(s.credit) || 0,
+        user_name: ''
+      });
+    }
+
+    const expParams = [];
+    let expSql = 'SELECT * FROM expenses WHERE 1=1';
+    expSql += this._rangeClause('date_time', from, to, expParams);
+    for (const e of this._formatRows(this.db.exec(expSql, expParams))) {
+      push({
+        date_time: e.date_time,
+        type: 'EXPENSE',
+        description: e.reason || 'مصروف نقدي',
+        ref_no: e.id,
+        in_amount: 0,
+        out_amount: Number(e.amount) || 0,
+        user_name: e.cashier_name || ''
+      });
+    }
+
+    const purParams = [];
+    let purSql = `SELECT * FROM purchases WHERE (payment_method = 'كاش' OR payment_method = 'نقدي')`;
+    purSql += this._rangeClause('date_time', from, to, purParams);
+    for (const p of this._formatRows(this.db.exec(purSql, purParams))) {
+      push({
+        date_time: p.date_time,
+        type: 'PURCHASE_CASH',
+        description: `فاتورة مشتريات نقدية: ${p.supplier_name}`,
+        ref_no: p.supplier_invoice_no || p.id,
+        in_amount: 0,
+        out_amount: Number(p.net_total) || 0,
+        user_name: ''
+      });
+    }
+
+    movements.sort((a, b) => String(a.date_time || '').localeCompare(String(b.date_time || '')));
+    return movements.slice(0, Math.max(1, Math.min(20000, Number(limit) || 5000)));
+  }
+
+  async getIncomeStatement({ from = '', to = '' } = {}) {
+    await this.init();
+    const invParams = [];
+    let invSql = `
+      SELECT
+        COUNT(*) AS invoices_count,
+        COALESCE(SUM(total_retail), 0) AS gross_sales,
+        COALESCE(SUM(total_cost), 0) AS cost_of_goods,
+        COALESCE(SUM(total_profit), 0) AS gross_profit,
+        COALESCE(SUM(discount), 0) AS total_discount
+      FROM invoices WHERE 1=1
+    `;
+    invSql += this._rangeClause('date_time', from, to, invParams);
+    const sales = this._formatRows(this.db.exec(invSql, invParams))[0] || {};
+
+    const refParams = [];
+    let refSql = 'SELECT COALESCE(SUM(refund_amount), 0) AS refunds_total, COUNT(*) AS refunds_count FROM sale_refunds WHERE 1=1';
+    refSql += this._rangeClause('date_time', from, to, refParams);
+    const refunds = this._formatRows(this.db.exec(refSql, refParams))[0] || {};
+
+    // Cost of the returned goods: the refund puts the stock back, so the cost
+    // of that part must leave the cost of goods sold as well. Otherwise a
+    // return would remove the revenue but keep the cost (double loss).
+    const rcParams = [];
+    let rcSql = `
+      SELECT COALESCE(SUM(
+        CASE WHEN i.total_retail > 0
+          THEN i.total_cost * MIN(1, r.refund_amount * 1.0 / i.total_retail)
+          ELSE 0 END
+      ), 0) AS returned_cost
+      FROM sale_refunds r
+      LEFT JOIN invoices i ON i.id = r.invoice_id
+      WHERE 1=1
+    `;
+    rcSql += this._rangeClause('r.date_time', from, to, rcParams);
+    const returnedCostRow = this._formatRows(this.db.exec(rcSql, rcParams))[0] || {};
+    const returnedCost = Math.round((Number(returnedCostRow.returned_cost) || 0) * 100) / 100;
+
+    const expParams = [];
+    let expSql = 'SELECT COALESCE(SUM(amount), 0) AS petty_total FROM expenses WHERE 1=1';
+    expSql += this._rangeClause('date_time', from, to, expParams);
+    const petty = this._formatRows(this.db.exec(expSql, expParams))[0] || {};
+
+    const fromMonth = from ? String(from).slice(0, 7) : '';
+    const toMonth = to ? String(to).slice(0, 7) : '';
+    const fixedParams = [];
+    let fixedSql = 'SELECT COALESCE(SUM(amount), 0) AS fixed_total FROM fixed_expenses WHERE 1=1';
+    if (fromMonth) { fixedSql += ' AND expense_month >= ?'; fixedParams.push(fromMonth); }
+    if (toMonth) { fixedSql += ' AND expense_month <= ?'; fixedParams.push(toMonth); }
+    const fixed = this._formatRows(this.db.exec(fixedSql, fixedParams))[0] || {};
+
+    const purParams = [];
+    let purSql = 'SELECT COALESCE(SUM(net_total), 0) AS purchases_total, COUNT(*) AS purchases_count FROM purchases WHERE 1=1';
+    purSql += this._rangeClause('date_time', from, to, purParams);
+    const purchases = this._formatRows(this.db.exec(purSql, purParams))[0] || {};
+
+    const grossSales = Math.round((Number(sales.gross_sales) || 0) * 100) / 100;
+    const refundsTotal = Math.round((Number(refunds.refunds_total) || 0) * 100) / 100;
+    const netSales = Math.round((grossSales - refundsTotal) * 100) / 100;
+    const grossCostOfGoods = Math.round((Number(sales.cost_of_goods) || 0) * 100) / 100;
+    const costOfGoods = Math.round(Math.max(0, grossCostOfGoods - returnedCost) * 100) / 100;
+    const grossProfit = Math.round((netSales - costOfGoods) * 100) / 100;
+    const pettyTotal = Math.round((Number(petty.petty_total) || 0) * 100) / 100;
+    const fixedTotal = Math.round((Number(fixed.fixed_total) || 0) * 100) / 100;
+    const expensesTotal = Math.round((pettyTotal + fixedTotal) * 100) / 100;
+    const netProfit = Math.round((grossProfit - expensesTotal) * 100) / 100;
+
+    return {
+      invoices_count: Number(sales.invoices_count) || 0,
+      gross_sales: grossSales,
+      refunds_total: refundsTotal,
+      refunds_count: Number(refunds.refunds_count) || 0,
+      net_sales: netSales,
+      cost_of_goods: costOfGoods,
+      cost_of_goods_gross: grossCostOfGoods,
+      returned_cost: returnedCost,
+      gross_profit: grossProfit,
+      total_discount: Math.round((Number(sales.total_discount) || 0) * 100) / 100,
+      petty_expenses: pettyTotal,
+      fixed_expenses: fixedTotal,
+      expenses_total: expensesTotal,
+      net_profit: netProfit,
+      purchases_total: Math.round((Number(purchases.purchases_total) || 0) * 100) / 100,
+      purchases_count: Number(purchases.purchases_count) || 0
+    };
+  }
+
+  async getExpenseJournal({ from = '', to = '' } = {}) {
+    await this.init();
+    const rows = [];
+    const pettyParams = [];
+    let pettySql = 'SELECT * FROM expenses WHERE 1=1';
+    pettySql += this._rangeClause('date_time', from, to, pettyParams);
+    for (const e of this._formatRows(this.db.exec(pettySql, pettyParams))) {
+      rows.push({
+        date_time: e.date_time,
+        source: 'نثرية',
+        category: 'مصروف نقدي',
+        title: e.reason || 'مصروف',
+        amount: Number(e.amount) || 0,
+        user_name: e.cashier_name || ''
+      });
+    }
+
+    const fromMonth = from ? String(from).slice(0, 7) : '';
+    const toMonth = to ? String(to).slice(0, 7) : '';
+    const fixedParams = [];
+    let fixedSql = 'SELECT * FROM fixed_expenses WHERE 1=1';
+    if (fromMonth) { fixedSql += ' AND expense_month >= ?'; fixedParams.push(fromMonth); }
+    if (toMonth) { fixedSql += ' AND expense_month <= ?'; fixedParams.push(toMonth); }
+    for (const f of this._formatRows(this.db.exec(fixedSql, fixedParams))) {
+      rows.push({
+        date_time: `${f.expense_month}-01T00:00:00.000Z`,
+        source: 'ثابتة',
+        category: f.category || 'ثابتة',
+        title: f.title || '',
+        amount: Number(f.amount) || 0,
+        user_name: f.created_by || ''
+      });
+    }
+
+    rows.sort((a, b) => String(a.date_time || '').localeCompare(String(b.date_time || '')));
+    return rows;
   }
 
   // Helper to format sql.js exec output into array of JS objects

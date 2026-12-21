@@ -1,7 +1,7 @@
 {
   "name": "pharmacy-pos-ui",
   "private": true,
-  "version": "1.5.66",
+  "version": "1.5.67",
   "mandatoryUpdate": true,
   "type": "module",
   "description": "PharmacyPOS — نظام إدارة صيدليات ونقاط بيع بواجهة عربية مع تقارير ورديات ذكية",
@@ -27,7 +27,12 @@
     "license:inspect": "node scripts/license-tool.mjs inspect",
     "license:revocations": "node scripts/build-revocations.mjs",
     "license:admin": "node scripts/license-admin.mjs",
+    "password:reset": "node scripts/password-reset-tool.mjs",
     "license:test": "node scripts/test-license-token.mjs && node scripts/test-license-parity.mjs && node scripts/test-license-revocation.mjs",
+    "test:machine-id": "node scripts/test-machine-id-stability.mjs",
+    "test:audit": "node scripts/test-audit-log.mjs",
+    "test:accounting": "node scripts/test-accounting-refunds.mjs",
+    "test:password-reset": "node scripts/test-password-reset-token.mjs",
     "test:restore": "node scripts/test-packaged-restore.cjs"
   },
   "dependencies": {

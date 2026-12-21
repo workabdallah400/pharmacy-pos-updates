@@ -76,6 +76,8 @@ try {
   cachedHwId = '';
 }
 
+let cachedMachineId = '';
+
 contextBridge.exposeInMainWorld('pharmacyElectron', {
   isElectron: true,
   invoke(channel, ...args) {
@@ -119,6 +121,38 @@ contextBridge.exposeInMainWorld('pharmacyElectron', {
       } catch (_) {}
     }
     return cachedHwId;
+  },
+  /**
+   * Fixed machine ID persisted by the main process (survives app updates).
+   * The first call may pass the legacy localStorage ID so an existing
+   * activation is carried over instead of demanding a new code.
+   */
+  getMachineId(legacyId, licenseMid) {
+    if (!cachedMachineId) {
+      try {
+        cachedMachineId = ipcRenderer.sendSync(
+          'security:get-machine-id',
+          typeof legacyId === 'string' ? legacyId : '',
+          typeof licenseMid === 'string' ? licenseMid : ''
+        ) || '';
+      } catch (_) {}
+    }
+    return cachedMachineId;
+  },
+  /** Durable licence copy in userData — survives updates and DB resets. */
+  loadLicenseRecord() {
+    try {
+      return ipcRenderer.sendSync('license:load') || '';
+    } catch (_) {
+      return '';
+    }
+  },
+  saveLicenseRecord(json) {
+    try {
+      return Boolean(ipcRenderer.sendSync('license:save', json));
+    } catch (_) {
+      return false;
+    }
   },
   verifyEd25519(jwkPublicKey, signatureBytes, messageBytes) {
     try {

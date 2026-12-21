@@ -1,9 +1,9 @@
 import { sqliteService } from '../db/sqliteService.js';
-import { verifyLicenseToken, decodeToken, isLegacyLicenseKeyFormat } from './licenseToken.js';
+import { verifyLicenseToken, decodeToken, isLegacyLicenseKeyFormat, base64UrlDecodeToBytes } from './licenseToken.js';
 import { LICENSE_PUBLIC_KEYS } from './licensePublicKey.js';
 import { normalizeMid, isRevokedPayload, mergeRevocations } from './licenseRevocation.js';
 import { BUNDLED_REVOCATIONS } from './licenseRevocations.js';
-import { getHardwareMachineId } from './electronBridge.js';
+import { getHardwareMachineId, getMachineIdFromBridge } from './electronBridge.js';
 
 const LICENSE_STORAGE_KEY = 'PHARMACY_LICENSE_DATA';
 const MACHINE_ID_STORAGE_KEY = 'PHARMACY_MACHINE_ID';
@@ -12,6 +12,48 @@ const REVOCATION_STORAGE_KEY = 'PHARMACY_LICENSE_REVOCATIONS';
 const LICENSE_EPOCH_KEY = 'PHARMACY_LICENSE_EPOCH_V1512';
 
 const TOKEN_PREFIX = 'LIC2.';
+
+/**
+ * Cleans an activation key copied from WhatsApp / a chat / a PDF.
+ *
+ * Copying a 280-character token easily picks up line breaks, RTL marks,
+ * zero-width joiners or surrounding quotes. Those invisible characters used to
+ * reach the signature check and produce the misleading "signature is invalid"
+ * error, which made pharmacies think their licence had been withdrawn.
+ */
+export function normalizeLicenseKey(raw) {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, '')
+    .replace(/[\s\u00A0]+/g, '')
+    .replace(/^[`'"«»]+|[`'"«»]+$/g, '')
+    .trim();
+}
+
+/**
+ * Explains a damaged token body (truncated / characters lost during a copy)
+ * instead of claiming the signature is wrong.
+ */
+function describeDamagedToken(key) {
+  const parts = String(key || '').split('.');
+  if (parts.length !== 3) {
+    return 'المفتاح ناقص أو فيه سطر مقطوع. انسخه كامل من رسالة المطور مرة واحدة.';
+  }
+  try {
+    const payload = decodeToken(key).payload;
+    if (!payload || typeof payload !== 'object' || !payload.typ) {
+      return 'المفتاح وصل ناقص أو متغيّر أثناء النسخ. اطلب من المطور إرساله في سطر واحد وانسخه بالكامل.';
+    }
+    const sig = base64UrlDecodeToBytes(parts[2]);
+    if (!sig || sig.length !== 64) {
+      return 'المفتاح وصل ناقص من آخره (التوقيع غير مكتمل). انسخ المفتاح كامل حتى آخر حرف.';
+    }
+  } catch (e) {
+    return 'المفتاح وصل ناقص أو متغيّر أثناء النسخ (راجع آخر حروف المفتاح).';
+  }
+  return '';
+}
+
 
 function emptyStatus(machineId, status = 'UNLICENSED') {
   return {
@@ -29,6 +71,11 @@ function emptyStatus(machineId, status = 'UNLICENSED') {
 
 function isLicenseTokenFormat(value) {
   return typeof value === 'string' && value.trim().startsWith(TOKEN_PREFIX);
+}
+
+/** EGYP-XXXX-YYYY-ZZZZ (hex) — the only shape a machine ID may have. */
+function isMachineIdValue(value) {
+  return /^EGYP-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(String(value || '').trim().toUpperCase());
 }
 
 /**
@@ -81,29 +128,60 @@ function isRevokedToken(payload, revocations) {
 }
 
 /**
- * Get or generate a persistent unique Machine ID for this computer
+ * Get the machine ID that the licence is bound to.
+ *
+ * The ID is FIXED once created: it is persisted by the Electron main process in
+ * `<userData>/machine-id.json`, a location no app update touches. A pharmacy
+ * therefore activates once and keeps working after every update — no new code.
+ *
+ * Order: durable file → legacy localStorage ID → hardware fingerprint.
  * Format: EGYP-XXXX-YYYY-ZZZZ
  */
 export function getMachineId() {
   try {
-    // Prefer real physical hardware identity from Electron preload (MachineGuid + Motherboard UUID + Physical MACs)
-    const hwId = getHardwareMachineId();
-    if (hwId && hwId.startsWith('EGYP-')) {
+    let savedLic = null;
+    try {
+      savedLic = JSON.parse(localStorage.getItem(LICENSE_STORAGE_KEY) || 'null');
+    } catch (_) {}
+
+    const localId = String(localStorage.getItem(MACHINE_ID_STORAGE_KEY) || '').trim();
+    const storedKey = String(savedLic?.license_key || '').trim();
+    // Only hand the legacy ID over when it actually carries a stored licence,
+    // so a stale random ID can never replace the real one.
+    const licensedLocalId =
+      isMachineIdValue(localId) && storedKey.startsWith(TOKEN_PREFIX) ? localId : '';
+
+    // The licence token names the exact ID it was signed for. It is passed
+    // along only to break ties between the two trustworthy candidates above.
+    let licenseMid = '';
+    if (storedKey.startsWith(TOKEN_PREFIX)) {
       try {
-        const savedLic = JSON.parse(localStorage.getItem(LICENSE_STORAGE_KEY) || 'null');
-        const existing = localStorage.getItem(MACHINE_ID_STORAGE_KEY);
-        // Preserve legacy ID ONLY if an already-activated LIC2 token is bound to it
-        if (existing && existing.startsWith('EGYP-') && existing !== hwId && savedLic?.license_key?.startsWith('LIC2.')) {
-          return existing;
-        }
+        const decoded = decodeToken(storedKey);
+        const mid = String(decoded?.payload?.mid || '').trim().toUpperCase();
+        if (isMachineIdValue(mid)) licenseMid = mid;
       } catch (_) {}
-      localStorage.setItem(MACHINE_ID_STORAGE_KEY, hwId);
+    }
+
+    // 1. Durable ID written once by the main process — survives every update.
+    const durableId = getMachineIdFromBridge(licensedLocalId, licenseMid);
+    if (isMachineIdValue(durableId)) {
+      if (durableId !== localId) {
+        try { localStorage.setItem(MACHINE_ID_STORAGE_KEY, durableId); } catch (_) {}
+      }
+      return durableId;
+    }
+
+    // 2. Legacy localStorage ID (browser build, or first run of this version).
+    if (isMachineIdValue(localId)) return localId;
+
+    // 3. Hardware identity (first run on this device).
+    const hwId = getHardwareMachineId();
+    if (isMachineIdValue(hwId)) {
+      try { localStorage.setItem(MACHINE_ID_STORAGE_KEY, hwId); } catch (_) {}
       return hwId;
     }
 
-    const existing = localStorage.getItem(MACHINE_ID_STORAGE_KEY);
-    if (existing && existing.startsWith('EGYP-')) return existing;
-
+    // 4. Deterministic fallback so the app always has a stable ID to show.
     const seed = 'POS-NODE-PRODUCTION';
 
     let h1 = 0xdeadbeef, h2 = 0x41c64e6d;
@@ -119,7 +197,7 @@ export function getMachineId() {
     const part3 = (combined.substring(8, 12) || '53D2').toUpperCase();
     const machineId = `EGYP-${part1}-${part2}-${part3}`;
 
-    localStorage.setItem(MACHINE_ID_STORAGE_KEY, machineId);
+    try { localStorage.setItem(MACHINE_ID_STORAGE_KEY, machineId); } catch (_) {}
     return machineId;
   } catch (e) {
     return 'EGYP-B009-4237-53D2';
@@ -146,27 +224,21 @@ export async function isLicenseKeyValidForMachine(key, machineId) {
 }
 
 /**
- * One-time per-device license epoch reset (v1.5.12).
- * Wipes previously stored activation codes and legacy Machine IDs once so
- * upgraded devices start clean on the Activation Screen with their true HWID.
+ * License epoch marker.
+ *
+ * Earlier versions (v1.5.12) wiped the stored activation here to purge
+ * symmetric legacy keys. That reset is gone: a stored key that is not a
+ * signed `LIC2` token is already rejected by `checkLicenseStatus`, while the
+ * wipe could hit a perfectly valid activation after a database restore or a
+ * skipped version — forcing the customer to buy a new code after an update.
+ *
+ * The marker is still written so the legacy `clearLicenseForEpoch()` DB calls
+ * in old builds cannot fire again for this device.
  */
-async function ensureCleanLicenseEpoch() {
+async function ensureLicenseEpoch() {
   try {
     if (typeof localStorage !== 'undefined' && localStorage.getItem(LICENSE_EPOCH_KEY) !== 'done') {
-      localStorage.removeItem(LICENSE_STORAGE_KEY);
-      localStorage.removeItem(MACHINE_ID_STORAGE_KEY);
       localStorage.setItem(LICENSE_EPOCH_KEY, 'done');
-    }
-  } catch (e) {}
-
-  try {
-    const clearedDb = await sqliteService.clearLicenseForEpoch('license_reset_epoch_v1512');
-    if (clearedDb && typeof localStorage !== 'undefined') {
-      try {
-        localStorage.removeItem(LICENSE_STORAGE_KEY);
-        localStorage.removeItem(MACHINE_ID_STORAGE_KEY);
-        localStorage.setItem(LICENSE_EPOCH_KEY, 'done');
-      } catch (e) {}
     }
   } catch (e) {}
 }
@@ -177,7 +249,7 @@ async function ensureCleanLicenseEpoch() {
  * LIC-EXP-*, REVOKE-MASTER-*, ...) are rejected by design.
  */
 export async function checkLicenseStatus() {
-  await ensureCleanLicenseEpoch();
+  await ensureLicenseEpoch();
   const machineId = getMachineId();
 
   // 1. Anti-Tamper Clock Check (monotonic high-water mark prevents 14-min rollback stepping)
@@ -217,6 +289,30 @@ export async function checkLicenseStatus() {
     const saved = localStorage.getItem(LICENSE_STORAGE_KEY);
     if (saved) localLicense = JSON.parse(saved);
   } catch (e) {}
+
+  // Durable fallback (Electron only): `userData/license.json`. This is what
+  // keeps an activated pharmacy licensed even if an update replaced the DB or
+  // the browser storage was cleared.
+  if (!dbLicense?.license_key && !localLicense?.license_key) {
+    try {
+      const bridge = typeof window !== 'undefined' ? window.pharmacyElectron : null;
+      if (bridge && typeof bridge.loadLicenseRecord === 'function') {
+        const raw = bridge.loadLicenseRecord();
+        if (raw) {
+          const restored = JSON.parse(raw);
+          if (restored && restored.license_key) {
+            localLicense = restored;
+            try {
+              localStorage.setItem(LICENSE_STORAGE_KEY, JSON.stringify(restored));
+            } catch (e) {}
+            try {
+              await sqliteService.saveLicenseInfo(restored);
+            } catch (e) {}
+          }
+        }
+      }
+    } catch (e) {}
+  }
 
   // REVOKED in either store always takes precedence so a stale DB copy cannot un-revoke
   const activeStatus = (dbLicense?.license_status === 'REVOKED' || localLicense?.license_status === 'REVOKED')
@@ -293,6 +389,12 @@ export async function checkLicenseStatus() {
  */
 async function persistLicenseRecord(record) {
   try {
+    const bridge = typeof window !== 'undefined' ? window.pharmacyElectron : null;
+    if (bridge && typeof bridge.saveLicenseRecord === 'function') {
+      bridge.saveLicenseRecord(JSON.stringify(record));
+    }
+  } catch (e) {}
+  try {
     await sqliteService.saveLicenseInfo(record);
   } catch (e) {
     console.warn('SQLite license save error:', e);
@@ -323,7 +425,7 @@ async function persistLicenseRecord(record) {
  * Legacy keys and unsigned revocation codes are rejected.
  */
 export async function activateLicenseKey(rawKey) {
-  const key = String(rawKey || '').trim();
+  const key = normalizeLicenseKey(rawKey);
   const machineId = getMachineId();
 
   if (!key) {
@@ -412,6 +514,17 @@ export async function activateLicenseKey(rawKey) {
       activated_at: ''
     });
 
+    try {
+      await sqliteService.recordAudit(
+        'LICENSE_REVOKE',
+        'system_license',
+        machineId,
+        `إلغاء ترخيص الجهاز ${machineId} — السبب: ${revocations[mid].reason}`
+          + (revocations[mid].lid ? ` — رقم الترخيص: ${revocations[mid].lid}` : ''),
+        'المالك'
+      );
+    } catch (e) {}
+
     return {
       success: false,
       isRevoked: true,
@@ -435,7 +548,8 @@ export async function activateLicenseKey(rawKey) {
       revokedLids
     });
   } catch (err) {
-    return { success: false, error: err.message || 'مفتاح التفعيل غير صحيح أو لا يخص هذا الجهاز.' };
+    const damaged = describeDamagedToken(key);
+    return { success: false, error: damaged || err.message || 'مفتاح التفعيل غير صحيح أو لا يخص هذا الجهاز.' };
   }
 
   if (verified.type !== 'LIFETIME' && verified.type !== 'TIMED') {
@@ -465,6 +579,18 @@ export async function activateLicenseKey(rawKey) {
     trial_days: 0,
     activated_at: nowIso
   });
+
+  try {
+    await sqliteService.recordAudit(
+      'LICENSE_ACTIVATE',
+      'system_license',
+      machineId,
+      `تفعيل ترخيص ${verified.type} للجهاز ${machineId}`
+        + (verified.payload?.lid ? ` — رقم الترخيص: ${verified.payload.lid}` : '')
+        + (verified.expiresAt ? ` — ينتهي: ${verified.expiresAt.slice(0, 10)}` : ' — مدى الحياة'),
+      'المالك'
+    );
+  } catch (e) {}
 
   const expDate = verified.expiresAt ? verified.expiresAt.slice(0, 10) : '';
   const days = verified.expiresAt

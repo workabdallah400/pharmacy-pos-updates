@@ -22,7 +22,7 @@ export function SuppliersModal({ isOpen, onClose, suppliers, onPaySupplier }) {
     );
   });
 
-  const handleConfirmPayment = (e) => {
+  const handleConfirmPayment = async (e) => {
     e.preventDefault();
     if (!payingSupplier) return;
 
@@ -39,10 +39,17 @@ export function SuppliersModal({ isOpen, onClose, suppliers, onPaySupplier }) {
       return;
     }
 
-    onPaySupplier(payingSupplier.id, amount);
-    setPayingSupplier(null);
-    setPaymentAmount('');
-    setPaymentError('');
+    try {
+      // The real service keeps the supplier ledger, the cash drawer and the
+      // audit trail in sync; a failure (closed shift, short drawer, missing
+      // permission) must be shown instead of closing the dialog.
+      await onPaySupplier(payingSupplier.id, amount);
+      setPayingSupplier(null);
+      setPaymentAmount('');
+      setPaymentError('');
+    } catch (err) {
+      setPaymentError(err?.message || 'تعذر تسجيل السداد. حاول مرة أخرى.');
+    }
   };
 
   return (

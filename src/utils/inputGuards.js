@@ -32,9 +32,32 @@ export function integerInput(value, maxLength = 9) {
   return digitsOnly(value, maxLength);
 }
 
-/** Decimal input: digits plus a single decimal point. */
+/**
+ * Signed integer input: digits with an optional leading minus.
+ *
+ * Stocks, quantities and bonuses can never be negative, but silently turning
+ * "-5" into "5" would let a typo add five phantom boxes to the shelf. Keeping
+ * the sign means each form's own validator refuses it with a visible message.
+ */
+export function signedIntInput(value, maxLength = 9) {
+  const source = String(value ?? '');
+  const isNegative = /^\s*-/.test(source);
+  const digits = latinDigits(source).replace(/\D+/g, '').slice(0, maxLength);
+  return isNegative ? `-${digits}` : digits;
+}
+
+/**
+ * Decimal input: digits plus a single decimal point.
+ *
+ * A typed minus sign is preserved on purpose. Silently turning "-50" into
+ * "50" would let a cashier who mistypes a sign take money out of the drawer
+ * the wrong way; keeping the sign lets each form's own validation reject it
+ * with a visible message.
+ */
 export function decimalInput(value, maxDecimals = 2) {
-  let raw = latinDigits(value).replace(/[^\d.]/g, '');
+  const source = String(value ?? '');
+  const isNegative = /^\s*-/.test(source);
+  let raw = latinDigits(source).replace(/[^\d.]/g, '');
   const firstDot = raw.indexOf('.');
   if (firstDot !== -1) {
     raw = raw.slice(0, firstDot + 1) + raw.slice(firstDot + 1).replace(/\./g, '');
@@ -43,7 +66,7 @@ export function decimalInput(value, maxDecimals = 2) {
       raw = `${intPart}.${(decPart || '').slice(0, maxDecimals)}`;
     }
   }
-  return raw;
+  return isNegative ? `-${raw}` : raw;
 }
 
 /** Phone: digits, an optional leading +, spaces and dashes for readability. */
