@@ -1,10 +1,12 @@
 const initSqlJs = require('sql.js');
 const fs = require('fs');
+const path = require('path');
 
+const appData = process.env.APPDATA || path.join(process.env.USERPROFILE || '', 'AppData', 'Roaming');
 const paths = [
   'public/pharmacy_pos.db',
-  ((process.env.APPDATA || '') + '/PharmacyPOS/pharmacy_pos.db'),
-  ((process.env.APPDATA || '') + '/pharmacy-pos-ui/pharmacy_pos.db')
+  path.join(appData, 'PharmacyPOS', 'pharmacy_pos.db'),
+  path.join(appData, 'pharmacy-pos-ui', 'pharmacy_pos.db')
 ];
 
 async function run() {

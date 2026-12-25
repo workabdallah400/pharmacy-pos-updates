@@ -254,7 +254,7 @@ class Session {
     try {
       const shot = await Promise.race([cdp.send('Page.captureScreenshot', { format: 'png' }), sleep(8000).then(() => null)]);
       if (shot && shot.data) {
-        fs.writeFileSync(require('node:path').join(require('node:os').tmpdir(), 'backup-tab.png'), Buffer.from(shot.data, 'base64'));
+        fs.writeFileSync(path.join(require('node:os').tmpdir(), 'backup-tab.png'), Buffer.from(shot.data, 'base64'));
         console.log('screenshot saved');
       } else console.log('screenshot timeout');
     } catch (e) {
